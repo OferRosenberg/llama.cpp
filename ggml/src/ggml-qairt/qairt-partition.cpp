@@ -1,3 +1,5 @@
+#include "qairt-profile.h"
+#include "qairt-host.h"
 #include "qairt-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -41,14 +43,15 @@ bool constant_tensor(const ggml_tensor * t, const std::vector<pending_output> & 
 struct tensor_inventory {
     std::vector<const ggml_tensor *> tensors;
     std::unordered_map<const ggml_tensor *, size_t> slots;
+    const size_t limit;
     size_t add(const ggml_tensor * t) {
         if (!t) { return SIZE_MAX; }
         const auto found = slots.find(t);
         if (found != slots.end()) { return found->second; }
-        if (tensors.size() >= 1024) { throw partition_error("Tensor inventory limit"); }
+        if (tensors.size() >= limit) { throw partition_error("Tensor inventory limit"); }
         const size_t slot = tensors.size(); slots[t] = slot; tensors.push_back(t); return slot;
     }
-    explicit tensor_inventory(const std::vector<ggml_tensor *> & nodes) {
+    explicit tensor_inventory(const std::vector<ggml_tensor *> & nodes, size_t tensor_limit) : limit(tensor_limit) {
         for (const auto * t : nodes) { add(t); }
         for (size_t i = 0; i < nodes.size(); ++i) {
             for (const auto * source : nodes[i]->src) {
@@ -67,7 +70,7 @@ class partition_builder final {
 public:
     partition_builder(prepared_run & entry, const std::vector<ggml_tensor *> & nodes, const tensor_inventory & inventory,
                       std::function<std::vector<fp16_bits>(const ggml_tensor *)> pack,
-                      const std::vector<pending_output> & pending, const std::vector<bool> & exports, bool w4fp16, bool app_write_weights) : w4fp16_(w4fp16), app_write_weights_(app_write_weights), entry_(entry), nodes_(nodes), inventory_(inventory), pack_(std::move(pack)), pending_(pending), exports_(exports) {
+                      const std::vector<pending_output> & pending, const std::vector<bool> & exports, const std::vector<uint32_t> & export_reasons, bool w4fp16, bool app_write_weights, bool residual_sum) : w4fp16_(w4fp16), app_write_weights_(app_write_weights), residual_sum_(residual_sum), entry_(entry), nodes_(nodes), inventory_(inventory), pack_(std::move(pack)), pending_(pending), exports_(exports), export_reasons_(export_reasons) {
         for (const auto * t : nodes) { members_[t] = true; }
     }
     void lower() {
@@ -133,10 +136,18 @@ public:
                     add({"gate", "qti.aisw", "ElementWiseMultiply", {a,sigmoid}, {gate}, {}, {}});
                     add({"up", "qti.aisw", "ElementWiseMultiply", {gate,input(t->src[1])}, {y}, {}, {}});
                 } else { add({"silu", "qti.aisw", "ElementWiseMultiply", {a,sigmoid}, {y}, {}, {}}); }
+            } else if (residual_sum_ && t->op == GGML_OP_ADD && ggml_are_same_shape(t->src[0],t->src[1]) &&
+                       ggml_are_same_shape(t,t->src[0]) && !constant_tensor(t->src[0],pending_) && !constant_tensor(t->src[1],pending_)) {
+                residual_sum(t,a,input(t->src[1]),y);
             } else if (elementwise_type(t->op)) {
                 add({"elementwise", "qti.aisw", elementwise_type(t->op), {a,input(t->src[1])}, {y}, {}, {}});
             } else { throw partition_error("Operation requires a separate recipe"); }
             values_[t] = y;
+            if (tensor_audit_enabled()) {
+                profile_record("QAIRT_PROFILE_ORIGIN {\"graph\":" + profile_quote(entry_.graph->name()) + ",\"id\":" + std::to_string(y.value) +
+                    ",\"kind\":\"generated\",\"ggml\":" + profile_quote(ggml_get_name(t)) + ",\"op\":" + profile_quote(ggml_op_name(t->op)) +
+                    ",\"exported\":" + (exports_[i] ? "true" : "false") + ",\"export_reasons\":" + std::to_string(export_reasons_[i]) + "}");
+            }
             entry_.partition->spans.push_back({i,first_op,entry_.partition->qnn_nodes-first_op});
         }
     }
@@ -159,6 +170,21 @@ private:
         if (y.value == null_tensor_id.value) { y = tensor(shape); }
         add({"reshape","qti.aisw",QNN_OP_RESHAPE,{x},{y},{},{}}); return y;
     }
+    void residual_sum(const ggml_tensor * t, tensor_id a, tensor_id b, tensor_id y) {
+        const uint64_t rows = uint64_t(ggml_nelements(t)) / uint64_t(t->ne[0]);
+        if (!rows || rows > UINT32_MAX) { throw partition_error("Residual row count exceeds QNN dimensions"); }
+        const uint32_t width = uint32_t(t->ne[0]);
+        const std::vector<uint32_t> row_shape {1,uint32_t(rows),1,width};
+        a = reshape(a,row_shape); b = reshape(b,row_shape);
+        const auto stacked = tensor({1,uint32_t(rows),2,width});
+        Qnn_Scalar_t axis = QNN_SCALAR_INIT; axis.dataType = QNN_DATATYPE_UINT_32; axis.uint32Value = 2;
+        add({"residual_concat","qti.aisw",QNN_OP_CONCAT,{a,b},{stacked},{{QNN_OP_CONCAT_PARAM_AXIS,axis}},{}});
+        const bool needs_reshape = row_shape != logical_shape(t);
+        const auto reduced = needs_reshape ? tensor(row_shape) : y;
+        Qnn_Scalar_t keep = QNN_SCALAR_INIT; keep.dataType = QNN_DATATYPE_BOOL_8; keep.bool8Value = 1;
+        add({"residual_sum","qti.aisw",QNN_OP_REDUCE_SUM,{stacked},{reduced},{{QNN_OP_REDUCE_SUM_PARAM_KEEP_DIMS,keep}},{{QNN_OP_REDUCE_SUM_PARAM_AXES,{1},{2}}}});
+        if (needs_reshape) { reshape(reduced,logical_shape(t),y); }
+    }
     tensor_id transpose(tensor_id x, const std::vector<uint32_t> & permutation) {
         const auto current = entry_.graph->find_tensor(x)->spec().dimensions;
         std::vector<uint32_t> shape; for (auto axis : permutation) { shape.push_back(current[axis]); }
@@ -180,6 +206,10 @@ private:
         } else {
             id = checked(entry_.graph->register_tensor(std::move(spec)));
             entry_.partition->inputs.push_back({inventory_.slots.at(t),id,kind,node});
+        }
+        if (tensor_audit_enabled()) {
+            profile_record("QAIRT_PROFILE_ORIGIN {\"graph\":" + profile_quote(entry_.graph->name()) + ",\"id\":" + std::to_string(id.value) +
+                ",\"kind\":\"external\",\"ggml\":" + profile_quote(ggml_get_name(t)) + ",\"input_kind\":" + std::to_string(uint32_t(kind)) + "}");
         }
         return id;
     }
@@ -335,12 +365,14 @@ private:
     }
     bool w4fp16_ = false;
     bool app_write_weights_ = false;
+    bool residual_sum_ = false;
     prepared_run & entry_;
     const std::vector<ggml_tensor *> & nodes_;
     const tensor_inventory & inventory_;
     std::function<std::vector<fp16_bits>(const ggml_tensor *)> pack_;
     const std::vector<pending_output> & pending_;
     const std::vector<bool> & exports_;
+    const std::vector<uint32_t> & export_reasons_;
     std::unordered_map<const ggml_tensor *,bool> members_;
     std::unordered_map<const ggml_tensor *,tensor_id> values_;
     std::vector<std::pair<const ggml_tensor *,tensor_id>> state_;
@@ -348,10 +380,10 @@ private:
 };
 }
 
-status backend_context::run_partition(const std::vector<ggml_tensor *> & nodes,const std::vector<bool> & exports,std::vector<pending_output> & pending) {
+status backend_context::run_partition(const std::vector<ggml_tensor *> & nodes,const std::vector<bool> & exports,const std::vector<uint32_t> & export_reasons,std::vector<pending_output> & pending) {
     try {
-        tensor_inventory inventory(nodes);
-        std::vector<uint64_t> key {0x504152544954494fULL,4,uint64_t(runtime_->config().enable_w4fp16),uint64_t(runtime_->config().app_write_weights),uint64_t(runtime_->config().share_weight_graphs),nodes.size(),inventory.tensors.size()};
+        tensor_inventory inventory(nodes, size_t(1024) * runtime_->config().graph_size_factor);
+        std::vector<uint64_t> key {0x504152544954494fULL,5,uint64_t(runtime_->config().residual_sum),uint64_t(runtime_->config().enable_w4fp16),uint64_t(runtime_->config().app_write_weights),uint64_t(runtime_->config().share_weight_graphs),nodes.size(),inventory.tensors.size()};
         for (bool exported : exports) { key.push_back(exported); }
         for (const auto * t:inventory.tensors) {
             key.push_back(t->op);key.push_back(t->type);key.push_back(t->view_offs);
@@ -378,7 +410,7 @@ status backend_context::run_partition(const std::vector<ggml_tensor *> & nodes,c
             } else { graph_context = checked(context_owner::create(runtime_)); }
             const auto graph_name = runtime_->config().shared_context ? "connected_partition_" + std::to_string(++next_graph_name_) : "connected_partition";
             fresh->graph=checked(graph_owner::create(std::move(graph_context),graph_name));
-            partition_builder builder(*fresh,nodes,inventory,[&](const ggml_tensor * t){return checked(pack(t,pending));},pending,exports,runtime_->config().enable_w4fp16,runtime_->config().app_write_weights);
+            partition_builder builder(*fresh,nodes,inventory,[&](const ggml_tensor * t){return checked(pack(t,pending));},pending,exports,export_reasons,runtime_->config().enable_w4fp16,runtime_->config().app_write_weights,runtime_->config().residual_sum);
             builder.lower();
             if(!reserve_cache(fresh->static_bytes)){throw partition_error("Static partition payload exceeds cache limit");}
             const auto finalization_start = std::chrono::steady_clock::now();
@@ -388,6 +420,14 @@ status backend_context::run_partition(const std::vector<ggml_tensor *> & nodes,c
             stats_.finalization_time_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(preparation_end - finalization_start).count());
             stats_.finalization_failures += !finalized.ok();
             checked(finalized);
+            if (profile_metadata_enabled()) {
+                for (const auto & span : fresh->partition->spans) {
+                    const auto * node = nodes[span.node];
+                    profile_record("QAIRT_PROFILE_SPAN {\"graph\":" + profile_quote(graph_name) + ",\"name\":" + profile_quote(ggml_get_name(node)) +
+                        ",\"ggml\":" + profile_quote(ggml_op_name(node->op)) + ",\"first\":" + std::to_string(span.first_op) +
+                        ",\"count\":" + std::to_string(span.count) + ",\"exported\":" + (exports[span.node] ? "true" : "false") + "}");
+                }
+            }
             if(runtime_->config().verbose_diagnostics) {
                 GGML_LOG_INFO("qairt: connected graph GGML=%zu QNN=%zu outputs=%zu W4=%zu first=%s last=%s\n",nodes.size(),fresh->partition->qnn_nodes,
                     fresh->outputs.size(),fresh->partition->w4_matmuls,ggml_get_name(nodes.front()),ggml_get_name(nodes.back()));
@@ -496,10 +536,8 @@ status backend_context::run_partition(const std::vector<ggml_tensor *> & nodes,c
         checked(entry->graph->execute(*binding));++stats_.executions;stats_.w4_executions+=entry->partition->w4_matmuls;
         stats_.exported_tensors += outputs.size();
         for(size_t i=0;i<outputs.size();++i){auto * t=nodes[entry->partition->output_nodes[i]];
-            if (runtime_->config().validate_numerics) {
-                for (const auto half : *outputs[i]) {
-                    if (!std::isfinite(ggml_fp16_to_fp32(half.bits))) { throw partition_error("Nonfinite partition output"); }
-                }
+            if (runtime_->config().validate_numerics && !finite_host_fp16(outputs[i]->data(), outputs[i]->size())) {
+                throw partition_error("Nonfinite partition output");
             }
             if(runtime_->config().validate_numerics && t->op==GGML_OP_SET_ROWS) {
                 const auto * cache=t->src[2];const auto * indices=t->src[1];const size_t rows=size_t(cache->ne[1]),width=size_t(cache->ne[0]);

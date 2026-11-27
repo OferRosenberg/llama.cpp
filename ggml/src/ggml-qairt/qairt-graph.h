@@ -62,10 +62,22 @@ public:
     status close();
     const tensor_record * find_tensor(tensor_id id) const noexcept;
     graph_state state() const noexcept { return state_; }
+    const std::string & name() const noexcept { return name_; }
     std::shared_ptr<context_owner> context() const noexcept { return context_; }
 private:
     friend class execution_binding;
     graph_owner() = default;
+    struct indexed_tensor {
+        const tensor_record * tensor;
+        size_t io_slot;
+    };
+    struct binding_tensor {
+        Qnn_Tensor_t descriptor;
+        size_t bytes;
+        status validate(buffer_view_const buffer) const;
+    };
+    const indexed_tensor * find_indexed_tensor(tensor_id id) const noexcept;
+    status prepare_bindings();
     std::shared_ptr<context_owner> context_;
     Qnn_GraphHandle_t graph_ = nullptr;
     std::string name_;
@@ -73,6 +85,9 @@ private:
     std::vector<std::unique_ptr<tensor_record>> tensors_;
     std::vector<tensor_id> input_ids_;
     std::vector<tensor_id> output_ids_;
+    std::vector<indexed_tensor> tensor_index_;
+    std::vector<binding_tensor> input_layout_;
+    std::vector<binding_tensor> output_layout_;
     mutable uint32_t active_bindings_ = 0;
     bool node_added_ = false;
     std::vector<tensor_id> produced_ids_;

@@ -2,6 +2,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #include "qairt-backend.h"
+#include "qairt-timing.h"
 
 #include <atomic>
 #include <cstring>
@@ -55,7 +56,32 @@ bool checked_access(ggml_backend_buffer_t buffer, const ggml_tensor * t, size_t 
 
 void weight_written(ggml_backend_buffer_t b, ggml_tensor * t, size_t offset, size_t size) {
     auto * c = static_cast<buffer_context *>(b->context);
-    if (!c->w4fp16 || !size) { return; }
+    if (!size) { return; }
+    if (c->lm_head_fp16) {
+        std::lock_guard<std::mutex> lock(c->weights_mutex);
+        const size_t begin = reinterpret_cast<uintptr_t>(t->data) - reinterpret_cast<uintptr_t>(c->storage);
+        const bool eligible = ggml_backend_buffer_get_usage(b) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && fp16_head_weight_layout(t);
+        // Any overlapping write invalidates a sidecar belonging to another tensor.
+        for (auto it = c->fp16_heads.begin(); it != c->fp16_heads.end();) {
+            if (it->first < begin + offset + size && begin + offset < it->first + it->second.source_bytes() &&
+                (it->first != begin || !eligible)) { it = c->fp16_heads.erase(it); }
+            else { ++it; }
+        }
+        if (eligible) {
+            try {
+                auto & upload = c->fp16_heads[begin];
+                auto prepared = upload.update(t,offset,size);
+                if (!prepared.ok()) { GGML_LOG_ERROR("qairt: LM-head preparation: %s\n",prepared.error().message.c_str()); }
+                if (prepared.ok() && upload.get() && c->diagnostics) {
+                    GGML_LOG_INFO("qairt: FP16 LM head initialized %s bytes=%zu conversions=%llu\n",ggml_get_name(t),upload.get()->size()*2,(unsigned long long)upload.preparations());
+                }
+            } catch (const std::exception & error) {
+                c->fp16_heads.erase(begin);
+                GGML_LOG_ERROR("qairt: LM-head preparation: %s\n",error.what());
+            }
+        }
+    }
+    if (!c->w4fp16) { return; }
     std::lock_guard<std::mutex> lock(c->weights_mutex);
     const size_t begin = reinterpret_cast<uintptr_t>(t->data) - reinterpret_cast<uintptr_t>(c->storage);
     const size_t first = begin + offset, last = first + size;
@@ -143,7 +169,7 @@ bool buffer_copy_n(ggml_backend_buffer_t b, const ggml_tensor * const * src, ggm
 void buffer_clear(ggml_backend_buffer_t b, uint8_t value) {
     auto * c = static_cast<buffer_context *>(b->context);
     std::memset(c->storage, value, c->size);
-    { std::lock_guard<std::mutex> lock(c->weights_mutex); c->weights.clear(); }
+    { std::lock_guard<std::mutex> lock(c->weights_mutex); c->weights.clear(); c->fp16_heads.clear(); }
     c->touch();
 }
 void buffer_reset(ggml_backend_buffer_t b) { static_cast<buffer_context *>(b->context)->touch(); }
@@ -186,6 +212,7 @@ void configure_buffer(buffer_context & buffer, ggml_backend_buffer_type_t buft) 
     const auto * state = static_cast<const registry_context *>(buft->context);
     if (state && state->config) {
         buffer.w4fp16 = state->config->enable_w4fp16;
+        buffer.lm_head_fp16 = state->config->lm_head_fp16;
         buffer.diagnostics = state->config->verbose_diagnostics;
     }
 }
@@ -198,17 +225,19 @@ void device_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
     props->name = device_name(dev); props->description = device_description(dev); props->type = device_type(dev);
 }
 // W4 sidecars require uploads through this backend, including non-mmap model loading.
+// FP16 LM-head sidecars also require complete uploads.
 bool buffer_host(ggml_backend_buffer_type_t buft) {
     const auto * state = static_cast<const registry_context *>(buft->context);
-    return !state || !state->config || !state->config->enable_w4fp16;
+    return !state || !state->config || (!state->config->enable_w4fp16 && !state->config->lm_head_fp16);
 }
 ggml_backend_buffer_type_t device_buft(ggml_backend_dev_t dev) { return &static_cast<registry_context *>(dev->context)->buft; }
 bool device_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
     return buft && buft->iface.get_name == buffer_type_name;
 }
-bool device_supports_op(ggml_backend_dev_t, const ggml_tensor * t) {
+bool device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * t) {
     try {
-        return primitive_supported(t);
+        const auto * state = static_cast<const registry_context *>(dev->context);
+        return primitive_supported(t) || (state->config && state->config->lm_head_fp16 && (fp16_head_supported(t) || (t && t->op == GGML_OP_NONE && fp16_head_weight_layout(t))));
     } catch (...) { return false; }
 }
 bool device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * t) {
@@ -271,8 +300,15 @@ bool get_stats(ggml_backend_t backend, ggml_backend_qairt_stats * stats) {
     *stats = static_cast<backend_context *>(backend->context)->stats();
     return true;
 }
-void * registry_proc(ggml_backend_reg_t, const char * name) {
-    return name && std::strcmp(name, "ggml_backend_qairt_get_stats") == 0 ? reinterpret_cast<void *>(get_stats) : nullptr;
+void * registry_proc(ggml_backend_reg_t reg, const char * name) {
+    if (!name) { return nullptr; }
+    if (std::strcmp(name, "ggml_backend_qairt_get_stats") == 0) { return reinterpret_cast<void *>(get_stats); }
+    const auto * state = static_cast<registry_context *>(reg->context);
+    if (state->config && state->config->enable_timing) {
+        if (std::strcmp(name, "ggml_backend_inference_timing_begin") == 0) { return reinterpret_cast<void *>(inference_timing_begin); }
+        if (std::strcmp(name, "ggml_backend_inference_timing_end") == 0) { return reinterpret_cast<void *>(inference_timing_end); }
+    }
+    return nullptr;
 }
 }
 
@@ -280,7 +316,7 @@ namespace ggml::qairt {
 void buffer_context::touch() noexcept { generation = next_generation.fetch_add(1); }
 bool qairt_buffer(ggml_backend_buffer_t b) noexcept { return b && b->buft->iface.get_name == buffer_type_name; }
 bool readable_tensor(const ggml_tensor * t) noexcept {
-    if ((!metadata_layout(t) && !weight_layout(t) && !index_layout(t)) || !t->data) { return false; }
+    if ((!metadata_layout(t) && !weight_layout(t) && !fp16_head_weight_layout(t) && !index_layout(t)) || !t->data) { return false; }
     auto b = tensor_buffer(t);
     if (!b || (!qairt_buffer(b) && !ggml_backend_buft_is_host(b->buft))) { return false; }
     const auto base = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(b));

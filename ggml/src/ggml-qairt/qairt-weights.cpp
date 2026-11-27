@@ -1,3 +1,4 @@
+#include "qairt-host.h"
 #include "qairt-weights.h"
 #include "ggml-impl.h"
 
@@ -17,11 +18,7 @@ bool valid_shape(size_t width, size_t rows) {
            rows <= preparation_limit / 4 / width;
 }
 bool half_values(const std::vector<float> & row, fp16_bits * output) {
-    for (size_t i = 0; i < row.size(); ++i) {
-        if (!std::isfinite(row[i]) || std::fabs(row[i]) > 65504.0f) { return false; }
-        output[i].bits = ggml_fp32_to_fp16(row[i]);
-    }
-    return true;
+    return convert_host_floats(row.data(), GGML_TYPE_F32, output, GGML_TYPE_F16, row.size(), true);
 }
 }
 

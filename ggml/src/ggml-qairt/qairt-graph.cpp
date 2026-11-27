@@ -1,5 +1,8 @@
 #include "qairt-graph.h"
+#include "qairt-timing.h"
+#include "qairt-profile.h"
 
+#include <algorithm>
 #include <limits>
 #include <cmath>
 #include <QnnOpDef.h>
@@ -68,14 +71,55 @@ status graph_owner::close() {
     if (context_) { --context_->active_graphs_; context_.reset(); }
     graph_ = nullptr;
     state_ = graph_state::closed;
+    tensor_index_.clear(); input_layout_.clear(); output_layout_.clear();
     tensors_.clear(); input_ids_.clear(); output_ids_.clear();
     return status::success();
 }
 
 const tensor_record * graph_owner::find_tensor(tensor_id id) const noexcept {
     if (state_ == graph_state::closed) { return nullptr; }
+    if (!tensor_index_.empty()) {
+        const auto * entry = find_indexed_tensor(id);
+        return entry ? entry->tensor : nullptr;
+    }
     for (const auto & tensor : tensors_) { if (tensor->id().value == id.value) { return tensor.get(); } }
     return nullptr;
+}
+
+const graph_owner::indexed_tensor * graph_owner::find_indexed_tensor(tensor_id id) const noexcept {
+    const auto it = std::lower_bound(tensor_index_.begin(), tensor_index_.end(), id.value,
+        [](const indexed_tensor & entry, uint32_t value) { return entry.tensor->id().value < value; });
+    return it != tensor_index_.end() && it->tensor->id().value == id.value ? &*it : nullptr;
+}
+
+status graph_owner::prepare_bindings() {
+    std::vector<indexed_tensor> index;
+    std::vector<binding_tensor> inputs, outputs;
+    index.reserve(tensors_.size());
+    inputs.reserve(input_ids_.size()); outputs.reserve(output_ids_.size());
+    for (const auto & tensor : tensors_) {
+        size_t slot = 0;
+        if (tensor->spec().role == QNN_TENSOR_TYPE_APP_WRITE || tensor->spec().role == QNN_TENSOR_TYPE_APP_READ) {
+            auto bytes = tensor->required_bytes();
+            if (!bytes.ok()) { return status::failure(bytes.error()); }
+            auto & layout = tensor->spec().role == QNN_TENSOR_TYPE_APP_READ ? outputs : inputs;
+            slot = layout.size();
+            layout.push_back({tensor->descriptor(), bytes.value()});
+        }
+        index.push_back({tensor.get(), slot});
+    }
+    std::sort(index.begin(), index.end(), [](const indexed_tensor & a, const indexed_tensor & b) { return a.tensor->id().value < b.tensor->id().value; });
+    tensor_index_ = std::move(index); input_layout_ = std::move(inputs); output_layout_ = std::move(outputs);
+    return status::success();
+}
+
+status graph_owner::binding_tensor::validate(buffer_view_const buffer) const {
+    const auto address = reinterpret_cast<uintptr_t>(buffer.data);
+    const size_t alignment = descriptor.v1.dataType == QNN_DATATYPE_FLOAT_16 ? alignof(fp16_bits) : alignof(uint32_t);
+    if (!buffer.data || buffer.bytes != bytes || address % alignment || buffer.bytes > std::numeric_limits<uintptr_t>::max() - address) {
+        return status::failure(host_error(error_stage::io_binding, "buffer", "Invalid pointer, alignment or byte length"));
+    }
+    return status::success();
 }
 
 result<tensor_id> graph_owner::register_tensor(tensor_spec spec) { return register_tensor(std::move(spec), {}); }
@@ -84,7 +128,7 @@ result<tensor_id> graph_owner::register_tensor(tensor_spec spec, buffer_view_con
     if (state_ != graph_state::building) {
         return result<tensor_id>::failure(host_error(error_stage::tensor_registration, "register_tensor", "Graph is not accepting tensors"));
     }
-    if (tensors_.size() >= 1024) { return result<tensor_id>::failure(host_error(error_stage::tensor_registration, "register_tensor", "Graph tensor limit")); }
+    if (tensors_.size() >= size_t(1024) * context_->runtime()->config().graph_size_factor) { return result<tensor_id>::failure(host_error(error_stage::tensor_registration, "register_tensor", "Graph tensor limit")); }
     auto bytes = tensor_record::checked_bytes(spec);
     if (!bytes.ok()) { return result<tensor_id>::failure(bytes.error()); }
     for (const auto & tensor : tensors_) {
@@ -115,6 +159,7 @@ result<tensor_id> graph_owner::register_tensor(tensor_spec spec, buffer_view_con
         state_ = graph_state::failed;
         return result<tensor_id>::failure(host_error(error_stage::tensor_registration, "tensorCreateGraphTensor", "Unexpected ID or fixed tensor metadata"));
     }
+    profile_tensor(name_, *tensors_.back());
     return result<tensor_id>::success(id);
 }
 
@@ -284,6 +329,35 @@ result<std::unique_ptr<op_packet>> op_packet::create(const graph_owner & graph, 
     if (spec.type_name == QNN_OP_SCATTER_ND) { return create_scatter(graph, spec); }
     if (spec.type_name == QNN_OP_GROUP_QUERY_ATTENTION) { return create_attention(graph, spec); }
     using packet_result = result<std::unique_ptr<op_packet>>;
+    // Keep pairwise residual reduction narrow: FP16, rank four and keep_dims=true.
+    if (spec.type_name == QNN_OP_REDUCE_SUM) {
+        auto fail = []() { return packet_result::failure(host_error(error_stage::op_validation, "ReduceSum packet", "Invalid pairwise FP16 reduction")); };
+        if (spec.name.empty() || spec.name.size() > 128 || spec.name.find('\0') != std::string::npos ||
+            spec.package_name != "qti.aisw" || spec.inputs.size() != 1 || spec.outputs.size() != 1 ||
+            spec.parameters.size() != 1 || spec.tensor_parameters.size() != 1) { return fail(); }
+        const auto * input = graph.find_tensor(spec.inputs[0]);
+        const auto * output = graph.find_tensor(spec.outputs[0]);
+        const auto & keep = spec.parameters[0]; const auto & axes = spec.tensor_parameters[0];
+        if (!input || !output || input->spec().dtype != QNN_DATATYPE_FLOAT_16 || output->spec().dtype != QNN_DATATYPE_FLOAT_16 ||
+            input->spec().role != QNN_TENSOR_TYPE_NATIVE ||
+            (output->spec().role != QNN_TENSOR_TYPE_NATIVE && output->spec().role != QNN_TENSOR_TYPE_APP_READ) ||
+            keep.name != QNN_OP_REDUCE_SUM_PARAM_KEEP_DIMS || keep.value.dataType != QNN_DATATYPE_BOOL_8 || keep.value.bool8Value != 1 ||
+            axes.name != QNN_OP_REDUCE_SUM_PARAM_AXES || axes.dtype != QNN_DATATYPE_UINT_32 || axes.dimensions != std::vector<uint32_t>{1} ||
+            axes.values.size() != 1) { return fail(); }
+        auto dims = input->spec().dimensions;
+        if (dims.size() != 4 || axes.values[0] >= dims.size() || dims[axes.values[0]] != 2) { return fail(); }
+        dims[axes.values[0]] = 1;
+        if (output->spec().dimensions != dims) { return fail(); }
+        auto packet = std::unique_ptr<op_packet>(new op_packet()); packet->spec_ = spec;
+        packet->inputs_ = {input->descriptor()}; packet->outputs_ = {output->descriptor()};
+        Qnn_Param_t keep_param = QNN_PARAM_INIT; keep_param.paramType = QNN_PARAMTYPE_SCALAR;
+        keep_param.name = packet->spec_.parameters[0].name.c_str(); keep_param.scalarParam = keep.value;
+        packet->parameters_.push_back(keep_param);
+        Qnn_Param_t axes_param = QNN_PARAM_INIT; axes_param.paramType = QNN_PARAMTYPE_TENSOR;
+        axes_param.name = packet->spec_.tensor_parameters[0].name.c_str(); axes_param.tensorParam = QNN_TENSOR_INIT;
+        packet->parameters_.push_back(axes_param);
+        return packet_result::success(std::move(packet));
+    }
     const bool reshape = spec.type_name == QNN_OP_RESHAPE;
     const bool slice = spec.type_name == QNN_OP_STRIDED_SLICE;
     const bool concat = spec.type_name == QNN_OP_CONCAT;
@@ -497,7 +571,7 @@ Qnn_OpConfig_t op_packet::descriptor() noexcept {
 
 status graph_owner::add_node(const op_spec & spec) {
     if (state_ != graph_state::building) { return status::failure(host_error(error_stage::node_addition, "graphAddNode", "Graph is not accepting a node")); }
-    if (produced_ids_.size() >= 1024) { return status::failure(host_error(error_stage::node_addition, "graphAddNode", "Graph node limit")); }
+    if (produced_ids_.size() >= size_t(1024) * context_->runtime()->config().graph_size_factor) { return status::failure(host_error(error_stage::node_addition, "graphAddNode", "Graph node limit")); }
     for (const auto id : spec.inputs) {
         if (spec.type_name == QNN_OP_GROUP_QUERY_ATTENTION && id.value == null_tensor_id.value) { continue; }
         const auto * tensor = find_tensor(id);
@@ -525,27 +599,46 @@ status graph_owner::add_node(const op_spec & spec) {
     code = runtime->domain()->call([&](const auto & api) { return api.graphAddNode(graph_, config); });
     if (code != QNN_SUCCESS) { state_ = graph_state::failed; return status::failure(sdk_error(error_stage::node_addition, "graphAddNode", code)); }
     for (const auto id : spec.outputs) { produced_ids_.push_back(id); }
+    profile_node(*this, name_, spec, config);
     node_added_ = true;
     return status::success();
 }
 
 status graph_owner::finalize() {
     if (state_ != graph_state::building || !node_added_) { return status::failure(host_error(error_stage::graph_finalize, "graphFinalize", "Graph needs its primitive node")); }
+    auto prepared = prepare_bindings();
+    if (!prepared.ok()) { return prepared; }
     auto runtime = context_->runtime();
-    auto code = runtime->domain()->call([&](const auto & api) { return api.graphFinalize(graph_, runtime->profile(), nullptr); });
+    Qnn_ErrorHandle_t code = QNN_SUCCESS;
+    if (runtime->config().enable_profile && optrace_profile_graph(name_)) {
+        auto profiled = finalize_profiled(runtime, graph_, name_);
+        if (!profiled.ok()) { state_ = graph_state::failed; return profiled; }
+    } else {
+        code = runtime->domain()->call([&](const auto & api) {
+            qnn_timing_scope timing(true);
+            return api.graphFinalize(graph_, runtime->profile(), nullptr);
+        });
+    }
     state_ = code == QNN_SUCCESS ? graph_state::finalized : graph_state::failed;
+    if (tensor_audit_enabled()) {
+        profile_record("QAIRT_PROFILE_GRAPHCOUNT {\"graph\":" + profile_quote(name_) + ",\"tensors\":" + std::to_string(tensors_.size()) +
+            ",\"inputs\":" + std::to_string(input_ids_.size()) + ",\"outputs\":" + std::to_string(output_ids_.size()) +
+            ",\"finalize_code\":" + std::to_string(code) + "}");
+    }
     return check_qnn(code, error_stage::graph_finalize, "graphFinalize");
 }
 
 result<std::unique_ptr<execution_binding>> execution_binding::create(std::shared_ptr<const graph_owner> graph) {
     using binding_result = result<std::unique_ptr<execution_binding>>;
-    if (!graph || graph->state_ != graph_state::finalized || graph->input_ids_.empty() || graph->input_ids_.size() > 256 || graph->output_ids_.empty() || graph->output_ids_.size() > 128) {
+    if (!graph || graph->state_ != graph_state::finalized || graph->input_ids_.empty() || graph->input_ids_.size() > size_t(256) * graph->context_->runtime()->config().graph_size_factor || graph->output_ids_.empty() || graph->output_ids_.size() > size_t(128) * graph->context_->runtime()->config().graph_size_factor) {
         return binding_result::failure(host_error(error_stage::io_binding, "binding.create", "Graph is not finalized with supported I/O"));
     }
     auto binding = std::unique_ptr<execution_binding>(new execution_binding());
     binding->graph_ = std::move(graph);
-    for (auto id : binding->graph_->input_ids_) { binding->inputs_.push_back(binding->graph_->find_tensor(id)->descriptor()); }
-    for (auto id : binding->graph_->output_ids_) { binding->outputs_.push_back(binding->graph_->find_tensor(id)->descriptor()); }
+    binding->inputs_.reserve(binding->graph_->input_layout_.size());
+    binding->outputs_.reserve(binding->graph_->output_layout_.size());
+    for (const auto & input : binding->graph_->input_layout_) { binding->inputs_.push_back(input.descriptor); }
+    for (const auto & output : binding->graph_->output_layout_) { binding->outputs_.push_back(output.descriptor); }
     binding->input_buffers_.resize(binding->inputs_.size());
     binding->output_buffers_.resize(binding->outputs_.size());
     ++binding->graph_->active_bindings_;
@@ -567,52 +660,57 @@ status execution_binding::bind_typed(tensor_id id, const void * data, size_t cou
 }
 
 status execution_binding::bind(tensor_id id, buffer_view_const buffer, bool output) {
-    const auto * tensor = graph_->find_tensor(id);
-    if (!tensor || tensor->spec().role != (output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_APP_WRITE)) {
+    const auto * entry = graph_->find_indexed_tensor(id);
+    if (!entry || entry->tensor->spec().role != (output ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_APP_WRITE)) {
         return status::failure(host_error(error_stage::io_binding, "bind", "Unknown ID or incorrect I/O role"));
     }
-    auto checked = validate_buffer(*tensor, buffer);
-    if (!checked.ok()) { return checked; }
     auto & descriptors = output ? outputs_ : inputs_;
-    for (size_t i = 0; i < descriptors.size(); ++i) {
-        if (descriptors[i].v1.id != id.value) { continue; }
-        if ((output ? output_buffers_[i].data : input_buffers_[i].data)) {
-            return status::failure(host_error(error_stage::io_binding, "bind", "Duplicate binding"));
-        }
-        descriptors[i] = tensor->descriptor(buffer);
-        if (output) { output_buffers_[i] = { const_cast<void *>(buffer.data), buffer.bytes }; }
-        else { input_buffers_[i] = buffer; }
-        return status::success();
+    const auto & layout = output ? graph_->output_layout_ : graph_->input_layout_;
+    const auto slot = entry->io_slot;
+    if (slot >= descriptors.size()) { return status::failure(host_error(error_stage::io_binding, "bind", "Tensor is absent from graph I/O")); }
+    auto checked = layout[slot].validate(buffer);
+    if (!checked.ok()) { return checked; }
+    if (output ? output_buffers_[slot].data != nullptr : input_buffers_[slot].data != nullptr) {
+        return status::failure(host_error(error_stage::io_binding, "bind", "Duplicate binding"));
     }
-    return status::failure(host_error(error_stage::io_binding, "bind", "Tensor is absent from graph I/O"));
-}
-
-static bool overlaps(buffer_view_const a, buffer_view_const b) {
-    const auto pa = reinterpret_cast<uintptr_t>(a.data);
-    const auto pb = reinterpret_cast<uintptr_t>(b.data);
-    return pa < pb + b.bytes && pb < pa + a.bytes;
+    descriptors[slot].v1.clientBuf = {const_cast<void *>(buffer.data), static_cast<uint32_t>(buffer.bytes)};
+    if (output) { output_buffers_[slot] = {const_cast<void *>(buffer.data), buffer.bytes}; }
+    else { input_buffers_[slot] = buffer; }
+    return status::success();
 }
 
 status execution_binding::validate_complete() const {
+    struct buffer_range { uintptr_t begin, end; bool output; };
+    std::vector<buffer_range> ranges;
+    ranges.reserve(inputs_.size() + outputs_.size());
     for (size_t i = 0; i < inputs_.size(); ++i) {
-        const auto * tensor = graph_->find_tensor({ inputs_[i].v1.id });
-        if (!tensor) { return status::failure(host_error(error_stage::io_binding, "validate", "Unknown input ID")); }
-        auto checked = validate_buffer(*tensor, input_buffers_[i]);
+        const auto & input = graph_->input_layout_[i];
+        if (inputs_[i].v1.id != input.descriptor.v1.id) { return status::failure(host_error(error_stage::io_binding, "validate", "Unknown input ID")); }
+        auto checked = input.validate(input_buffers_[i]);
         if (!checked.ok()) { return checked; }
+        const auto begin = reinterpret_cast<uintptr_t>(input_buffers_[i].data);
+        ranges.push_back({begin, begin + input_buffers_[i].bytes, false});
     }
     for (size_t i = 0; i < outputs_.size(); ++i) {
-        const auto * tensor = graph_->find_tensor({ outputs_[i].v1.id });
-        if (!tensor) { return status::failure(host_error(error_stage::io_binding, "validate", "Unknown output ID")); }
-        buffer_view_const output {output_buffers_[i].data, output_buffers_[i].bytes};
-        auto checked = validate_buffer(*tensor, output);
+        const auto & output = graph_->output_layout_[i];
+        if (outputs_[i].v1.id != output.descriptor.v1.id) { return status::failure(host_error(error_stage::io_binding, "validate", "Unknown output ID")); }
+        buffer_view_const buffer {output_buffers_[i].data, output_buffers_[i].bytes};
+        auto checked = output.validate(buffer);
         if (!checked.ok()) { return checked; }
-        for (auto input : input_buffers_) {
-            if (overlaps(input, output)) { return status::failure(host_error(error_stage::io_binding, "validate", "Input/output buffers overlap")); }
-        }
-        for (size_t j = 0; j < i; ++j) {
-            if (overlaps(output, {output_buffers_[j].data, output_buffers_[j].bytes})) {
-                return status::failure(host_error(error_stage::io_binding, "validate", "Output buffers overlap"));
-            }
+        const auto begin = reinterpret_cast<uintptr_t>(buffer.data);
+        ranges.push_back({begin, begin + buffer.bytes, true});
+    }
+    std::sort(ranges.begin(), ranges.end(), [](const buffer_range & a, const buffer_range & b) { return a.begin < b.begin; });
+    uintptr_t input_end = 0, output_end = 0;
+    // Input aliases are legal; each writable range must avoid all other ranges.
+    for (const auto & range : ranges) {
+        if (range.output) {
+            if (range.begin < input_end) { return status::failure(host_error(error_stage::io_binding, "validate", "Input/output buffers overlap")); }
+            if (range.begin < output_end) { return status::failure(host_error(error_stage::io_binding, "validate", "Output buffers overlap")); }
+            output_end = std::max(output_end, range.end);
+        } else {
+            if (range.begin < output_end) { return status::failure(host_error(error_stage::io_binding, "validate", "Input/output buffers overlap")); }
+            input_end = std::max(input_end, range.end);
         }
     }
     return status::success();
@@ -625,7 +723,15 @@ status graph_owner::execute(execution_binding & binding) const {
     auto checked = binding.validate_complete();
     if (!checked.ok()) { return checked; }
     auto runtime = context_->runtime();
+    const bool capture = runtime->config().enable_profile && detailed_profile_capture();
+    if (capture) {
+        auto profiled = execute_profiled(runtime, graph_, name_, binding.inputs_.data(), uint32_t(binding.inputs_.size()),
+                                        binding.outputs_.data(), uint32_t(binding.outputs_.size()));
+        if (!profiled.ok()) { return profiled; }
+    }
     auto code = runtime->domain()->call([&](const auto & api) {
+        if (capture) { return Qnn_ErrorHandle_t(QNN_SUCCESS); }
+        qnn_timing_scope timing;
         return api.graphExecute(graph_, binding.inputs_.data(), static_cast<uint32_t>(binding.inputs_.size()),
             binding.outputs_.data(), static_cast<uint32_t>(binding.outputs_.size()), runtime->profile(), nullptr);
     });
@@ -635,8 +741,7 @@ status graph_owner::execute(execution_binding & binding) const {
     }
     for (size_t i = 0; i < binding.outputs_.size(); ++i) {
         const auto & tensor = binding.outputs_[i];
-        const auto * record = find_tensor(output_ids_[i]);
-        const auto original = record->descriptor();
+        const auto & original = output_layout_[i].descriptor;
         if (tensor.version != QNN_TENSOR_VERSION_1 || tensor.v1.id != output_ids_[i].value ||
             tensor.v1.rank != original.v1.rank || tensor.v1.dimensions != original.v1.dimensions ||
             tensor.v1.dataType != original.v1.dataType || tensor.v1.type != original.v1.type ||

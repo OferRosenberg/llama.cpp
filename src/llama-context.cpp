@@ -512,6 +512,13 @@ llama_context::llama_context(
                 if (ggml_backend_set_n_threads_fn) {
                     set_n_threads_fns.emplace_back(backend.get(), ggml_backend_set_n_threads_fn);
                 }
+                auto timing_begin = reinterpret_cast<void (*)(uint32_t)>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_inference_timing_begin"));
+                auto timing_end = reinterpret_cast<void (*)()>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_inference_timing_end"));
+                if (timing_begin && timing_end) {
+                    inference_timing_fns.push_back({timing_begin, timing_end});
+                }
             }
         }
 
@@ -2147,6 +2154,16 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    struct timing_scope {
+        const std::vector<inference_timing_hooks> & hooks;
+        timing_scope(const std::vector<inference_timing_hooks> & hooks, uint32_t tokens) : hooks(hooks) {
+            for (const auto & hook : hooks) { hook.begin(tokens); }
+        }
+        ~timing_scope() {
+            for (auto it = hooks.rbegin(); it != hooks.rend(); ++it) { it->end(); }
+        }
+    } timing(inference_timing_fns, static_cast<uint32_t>(batch_inp.tokens.size()));
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);

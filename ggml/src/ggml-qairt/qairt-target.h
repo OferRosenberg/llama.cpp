@@ -13,11 +13,15 @@ struct runtime_config {
     std::filesystem::path library_directory;
     bool enable_w4fp16 = false;
     bool app_write_weights = false;
+    bool residual_sum = false;
     bool share_weight_graphs = false;
     bool shared_context = false;
     bool validate_numerics = false;
     bool enable_profile = false;
+    bool enable_timing = false;
+    bool lm_head_fp16 = false;
     bool verbose_diagnostics = false;
+    uint32_t graph_size_factor = 1;
 };
 
 struct target_descriptor {

@@ -458,6 +458,44 @@ static void grouped_runtime_test(ggml_backend_t backend) {
     }
     ggml_free(c);
 }
+
+static void native_intermediates_test(ggml_backend_t backend) {
+    auto get_stats = reinterpret_cast<ggml_backend_qairt_get_stats_t>(ggml_backend_reg_get_proc_address(
+        ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)), "ggml_backend_qairt_get_stats"));
+    CHECK(get_stats != nullptr);
+    if (!get_stats) { return; }
+    for (bool public_intermediate : {false, true}) {
+        auto * c = context();
+        auto * weights = ggml_new_tensor_2d(c, GGML_TYPE_F16, 32, 32);
+        auto * input = ggml_new_tensor_1d(c, GGML_TYPE_F16, 32);
+        auto * increment = ggml_new_tensor_1d(c, GGML_TYPE_F32, 32);
+        auto * projected = ggml_mul_mat(c, weights, input);
+        if (public_intermediate) { ggml_set_output(projected); }
+        auto * mixed = ggml_mul(c, ggml_add(c, projected, increment), increment);
+        auto * output = ggml_mul_mat(c, weights, mixed);
+        auto * graph = ggml_new_graph(c); ggml_build_forward_expand(graph, output);
+        auto buffer = ggml_backend_alloc_ctx_tensors(c, backend);
+        CHECK(buffer != nullptr);
+        if (buffer) {
+            std::vector<float> identity(32 * 32);
+            for (size_t i = 0; i < 32; ++i) { identity[i * 32 + i] = 1; }
+            upload(weights, identity);
+            upload(input, std::vector<float>(32, 0.5f));
+            upload(increment, std::vector<float>(32, 0.25f));
+            ggml_backend_qairt_stats before {}, after {};
+            CHECK(get_stats(backend, &before));
+            CHECK(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+            CHECK(get_stats(backend, &after));
+            CHECK(after.executions == before.executions + 1);
+            CHECK(after.exported_tensors == before.exported_tensors + (public_intermediate ? 2 : 1));
+            expect(output, std::vector<float>(32, 0.1875f), 0);
+            if (public_intermediate) { expect(projected, std::vector<float>(32, 0.5f), 0); }
+            ggml_backend_buffer_free(buffer);
+        }
+        ggml_free(c);
+    }
+}
+
 int main(int argc, char ** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--m2-host") == 0) { m2_host_tests(); }
     else if (argc == 2 && std::strcmp(argv[1], "--host") == 0) { host_tests(); }
@@ -470,6 +508,12 @@ int main(int argc, char ** argv) {
             auto backend = dev ? ggml_backend_dev_init(dev, nullptr) : nullptr;
             CHECK(backend != nullptr);
             if (backend) {
+                if (argc == 2 && std::strcmp(argv[1], "--native-intermediates") == 0) {
+                    native_intermediates_test(backend);
+                    ggml_backend_free(backend);
+                    std::printf("QAIRT native intermediate checks: %d, failures: %d\n", checks, failures);
+                    return failures ? 1 : 0;
+                }
                 if (argc == 2 && std::strcmp(argv[1], "--runtime-path") == 0) {
                     partition_dispatch_test(backend); runtime_path_test(backend); boundary_alias_test(backend); boundary_observation_test(backend); boundary_reuse_test(backend); boundary_scheduler_test(backend); grouped_runtime_test(backend);
                     ggml_backend_free(backend);

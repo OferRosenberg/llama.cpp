@@ -38,6 +38,17 @@ static void test_configuration() {
     auto separate = config_parser::from_environment();
     CHECK(separate.ok() && !separate.value().shared_context);
     _putenv_s("GGML_QAIRT_SHARED_CONTEXT", "");
+    for (const char * value : {"0", "3", "32", "-1", "+2", "2x", " 2", "2 ", "999999999999"}) {
+        _putenv_s("GGML_QAIRT_GRAPH_SIZE_FACTOR", value);
+        CHECK(!config_parser::from_environment().ok());
+    }
+    for (uint32_t factor : {1u, 2u, 4u, 8u, 16u}) {
+        _putenv_s("GGML_QAIRT_GRAPH_SIZE_FACTOR", std::to_string(factor).c_str());
+        const auto parsed = config_parser::from_environment();
+        CHECK(parsed.ok() && parsed.value().graph_size_factor == factor);
+    }
+    _putenv_s("GGML_QAIRT_GRAPH_SIZE_FACTOR", "");
+    CHECK(config_parser::from_environment().value().graph_size_factor == 1);
     auto htp = config_parser::parse_target("HTP");
     CHECK(htp.ok());
     if (htp.ok()) { CHECK(htp.value() == target_kind::htp); }
@@ -57,6 +68,9 @@ static void test_configuration() {
     CHECK(!config_parser::validate(config).ok());
     config.library_directory = "C:\\QNN";
     CHECK(config_parser::validate(config).ok());
+    config.graph_size_factor = 3;
+    CHECK(!config_parser::validate(config).ok());
+    config.graph_size_factor = 1;
     CHECK(target_catalog::describe(target_kind::htp).adapter_enabled);
     CHECK(!target_catalog::describe(target_kind::gpu).adapter_enabled);
     CHECK(!target_catalog::describe(target_kind::cpu).adapter_enabled);
@@ -390,6 +404,90 @@ static status exercise_graph(std::shared_ptr<runtime_owner> runtime, bool negati
     return context.value()->close();
 }
 
+
+static void test_binding_ranges() {
+    fake = {};
+    auto table = fake_table();
+    table.tensorCreateGraphTensor = [](Qnn_GraphHandle_t, Qnn_Tensor_t * tensor) -> Qnn_ErrorHandle_t {
+        const uint32_t ids[] = {UINT32_MAX - 1, 0, 17, 0x80000000u};
+        tensor->v1.id = ids[fake.tensor_index++];
+        return QNN_SUCCESS;
+    };
+    table.backendValidateOpConfig = [](Qnn_BackendHandle_t, Qnn_OpConfig_t op) -> Qnn_ErrorHandle_t {
+        CHECK(std::strcmp(op.v1.typeName, "Sigmoid") == 0);
+        return QNN_SUCCESS;
+    };
+    table.graphExecute = [](Qnn_GraphHandle_t, const Qnn_Tensor_t *, uint32_t, Qnn_Tensor_t * outputs, uint32_t, Qnn_ProfileHandle_t, Qnn_SignalHandle_t) -> Qnn_ErrorHandle_t {
+        if (++fake.executions == 1) { outputs[0].v1.rank = 0; }
+        return QNN_SUCCESS;
+    };
+    auto domain = runtime_test_access::domain(table);
+    auto runtime = runtime_test_access::runtime(domain);
+    CHECK(runtime.ok());
+    if (!runtime.ok()) { return; }
+    auto context = context_owner::create(runtime.value());
+    CHECK(context.ok());
+    if (!context.ok()) { return; }
+    auto graph = graph_owner::create(context.value(), "binding_ranges");
+    CHECK(graph.ok());
+    if (!graph.ok()) { return; }
+    std::array<tensor_id, 4> ids {};
+    std::array<const tensor_record *, 4> records {};
+    for (size_t i = 0; i < ids.size(); ++i) {
+        auto id = graph.value()->register_tensor({"io" + std::to_string(i), i < 2 ? QNN_TENSOR_TYPE_APP_WRITE : QNN_TENSOR_TYPE_APP_READ, QNN_DATATYPE_FLOAT_16, {4}});
+        CHECK(id.ok());
+        if (!id.ok()) { return; }
+        ids[i] = id.value(); records[i] = graph.value()->find_tensor(ids[i]);
+    }
+    CHECK(graph.value()->add_node(op_spec::sigmoid(ids[0], ids[2])).ok());
+    CHECK(graph.value()->add_node(op_spec::sigmoid(ids[1], ids[3])).ok());
+    CHECK(graph.value()->finalize().ok());
+    for (size_t i = 0; i < ids.size(); ++i) { CHECK(graph.value()->find_tensor(ids[i]) == records[i]); }
+    CHECK(!graph.value()->find_tensor(null_tensor_id));
+    CHECK(!graph.value()->find_tensor({18}));
+    std::array<fp16_bits, 16> storage {};
+    auto overlap = [](size_t a, size_t b) { return a < b + 4 && b < a + 4; };
+    for (size_t a : {0u, 1u, 3u, 4u, 8u, 12u}) {
+        for (size_t b : {0u, 1u, 3u, 4u, 8u, 12u}) {
+            for (size_t y : {0u, 1u, 3u, 4u, 8u, 12u}) {
+                for (size_t z : {0u, 1u, 3u, 4u, 8u, 12u}) {
+                    auto binding = execution_binding::create(graph.value());
+                    CHECK(binding.ok());
+                    if (!binding.ok()) { return; }
+                    CHECK(binding.value()->bind_output(ids[3], {storage.data() + z, 8}).ok());
+                    CHECK(binding.value()->bind_input(ids[1], {storage.data() + b, 8}).ok());
+                    CHECK(binding.value()->bind_output(ids[2], {storage.data() + y, 8}).ok());
+                    CHECK(binding.value()->bind_input(ids[0], {storage.data() + a, 8}).ok());
+                    const bool valid = !overlap(y, a) && !overlap(y, b) && !overlap(z, a) && !overlap(z, b) && !overlap(y, z);
+                    CHECK(binding.value()->validate_complete().ok() == valid);
+                }
+            }
+        }
+    }
+    for (size_t iteration = 0; iteration < 2; ++iteration) {
+        auto binding = execution_binding::create(graph.value());
+        CHECK(binding.ok());
+        if (!binding.ok()) { return; }
+        CHECK(!binding.value()->bind_input(ids[0], {reinterpret_cast<const void *>(UINTPTR_MAX - 3), 8}).ok());
+        CHECK(!binding.value()->bind_input(ids[0], {reinterpret_cast<const char *>(storage.data()) + 1, 8}).ok());
+        CHECK(!binding.value()->bind_output(ids[0], {storage.data(), 8}).ok());
+        CHECK(binding.value()->bind_input(ids[0], {storage.data(), 8}).ok());
+        CHECK(!binding.value()->bind_input(ids[0], {storage.data() + 4, 8}).ok());
+        CHECK(binding.value()->bind_input(ids[1], {storage.data(), 8}).ok());
+        CHECK(binding.value()->bind_output(ids[2], {storage.data() + 4, 8}).ok());
+        CHECK(!binding.value()->validate_complete().ok());
+        CHECK(binding.value()->bind_output(ids[3], {storage.data() + 8, 8}).ok());
+        CHECK(binding.value()->validate_complete().ok());
+        CHECK(graph.value()->execute(*binding.value()).ok() == (iteration == 1));
+        CHECK(!graph.value()->close().ok());
+    }
+    CHECK(graph.value()->close().ok());
+    for (auto id : ids) { CHECK(!graph.value()->find_tensor(id)); }
+    CHECK(context.value()->close().ok());
+    CHECK(runtime.value()->close().ok());
+    CHECK(domain->statistics().acquired == domain->statistics().released);
+}
+
 static void test_graphs() {
     fake = {};
     auto domain = runtime_test_access::domain(fake_table());
@@ -489,6 +587,7 @@ int main(int argc, char ** argv) {
             test_tensor_sizes();
             test_platform_and_handles();
             test_graphs();
+            test_binding_ranges();
             std::printf("QAIRT host checks: %d, failures: %d\n", checks, failures);
             return failures ? 1 : 0;
         }

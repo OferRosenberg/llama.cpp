@@ -3,6 +3,7 @@
 #include "qairt-graph.h"
 #include "qairt-lowering.h"
 #include "qairt-weights.h"
+#include "qairt-lm-head.h"
 #include "ggml-qairt.h"
 #include <memory>
 #include <mutex>
@@ -22,8 +23,10 @@ struct buffer_context {
     uint64_t generation = 0;
     bool w4fp16 = false;
     bool diagnostics = false;
+    bool lm_head_fp16 = false;
     mutable std::mutex weights_mutex;
     std::unordered_map<size_t,buffer_weight> weights;
+    std::unordered_map<size_t,fp16_head_upload> fp16_heads;
     void touch() noexcept;
 };
 
@@ -92,8 +95,9 @@ private:
     result<std::vector<uint8_t>> numerical_bytes(const ggml_tensor * tensor, const std::vector<pending_output> & pending) const;
     result<std::vector<uint8_t>> mask_bytes(const ggml_tensor * tensor, const std::vector<pending_output> & pending) const;
     result<std::vector<float>> float_parameters(const ggml_tensor * tensor, const std::vector<pending_output> & pending) const;
-    status run_partition(const std::vector<ggml_tensor *> & nodes, const std::vector<bool> & exports, std::vector<pending_output> & pending);
+    status run_partition(const std::vector<ggml_tensor *> & nodes, const std::vector<bool> & exports, const std::vector<uint32_t> & export_reasons, std::vector<pending_output> & pending);
     bool reserve_cache(size_t additional, const prepared_run * keep = nullptr);
+    status run_fp16_head(ggml_tensor * tensor, std::vector<pending_output> & pending);
     ggml_backend_t cpu_backend_ = nullptr;
     std::shared_ptr<runtime_owner> runtime_;
     std::shared_ptr<context_owner> shared_context_;

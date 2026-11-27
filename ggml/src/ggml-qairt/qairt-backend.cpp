@@ -1,23 +1,25 @@
+#include "qairt-profile.h"
+#include "qairt-host.h"
 #include "ggml-cpu.h"
 #include "qairt-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <unordered_set>
 
 namespace ggml::qairt {
 namespace {
+
 constexpr size_t staging_limit = 256 * 1024 * 1024;
 constexpr size_t cache_limit = 512;
 constexpr uint64_t static_cache_limit = uint64_t(4) * 1024 * 1024 * 1024;
 
-constexpr size_t partition_tensor_limit = 1024;
-size_t partition_tensor_cost(const ggml_tensor * t) {
+size_t partition_tensor_cost(const ggml_tensor * t, size_t partition_tensor_limit) {
     if (metadata_op(t->op)) { return 0; }
     // Each decomposed head needs two slices with range tensors and a matmul output.
     if (t->op == GGML_OP_MUL_MAT) {
@@ -56,15 +58,17 @@ std::vector<uint8_t> output_bytes(const pending_output & output) {
     std::vector<uint8_t> bytes(dense_bytes(output.tensor));
     if (output.tensor->type == GGML_TYPE_F16) { std::memcpy(bytes.data(), output.values->data(), bytes.size()); }
     else {
-        for (size_t i = 0; i < output.values->size(); ++i) {
-            const float value = ggml_fp16_to_fp32((*output.values)[i].bits);
-            std::memcpy(bytes.data() + i * 4, &value, 4);
-        }
+        convert_host_floats(output.values->data(), GGML_TYPE_F16, bytes.data(), GGML_TYPE_F32,
+                            output.values->size(), false);
     }
     return bytes;
 }
 void commit_outputs(const std::vector<pending_output> & pending, ggml_backend_qairt_stats & stats) {
     for (const auto & output : pending) {
+        if (tensor_audit_enabled()) {
+            profile_record("QAIRT_PROFILE_HOST_COMMIT {\"producer\":" + profile_quote(ggml_get_name(output.tensor)) +
+                ",\"op\":" + profile_quote(ggml_op_name(output.tensor->op)) + ",\"usage\":\"write_ggml_buffer\"}");
+        }
         auto bytes = output_bytes(output);
         ggml_backend_tensor_set(output.tensor, bytes.data(), 0, bytes.size());
         ++stats.materialized_outputs;
@@ -96,7 +100,7 @@ std::unordered_set<const ggml_tensor *> observable_outputs(const ggml_cgraph * g
 }
 
 result<std::vector<uint8_t>> materialize(const ggml_tensor * t, enum ggml_type type,
-                                         const std::vector<pending_output> & pending, bool validate = true) {
+                                         const std::vector<pending_output> & pending, bool validate = true, const char * usage = "numerical_packing") {
     using bytes_result = result<std::vector<uint8_t>>;
     if (!readable_tensor(t) || dense_bytes(t) > staging_limit) {
         return bytes_result::failure(conversion_error("Unsupported source buffer or staging size"));
@@ -107,13 +111,30 @@ result<std::vector<uint8_t>> materialize(const ggml_tensor * t, enum ggml_type t
     if (count > staging_limit / target_element) { return bytes_result::failure(conversion_error("Conversion exceeds staging size")); }
     // A retained producer provides FP16 directly, including strided metadata views.
     if (const auto * output = retained_storage(t, pending)) {
+        if (tensor_audit_enabled()) {
+            profile_record("QAIRT_PROFILE_HOST_READ {\"producer\":" + profile_quote(ggml_get_name(output->tensor)) +
+                ",\"source\":" + profile_quote(ggml_get_name(t)) + ",\"usage\":" + profile_quote(usage) + "}");
+        }
         const size_t offset = (reinterpret_cast<uintptr_t>(t->data) - reinterpret_cast<uintptr_t>(output->tensor->data)) / source_element;
         std::vector<uint8_t> packed(count * target_element);
-        for (size_t row = 0; row < count / size_t(t->ne[0]); ++row) {
-            for (size_t col = 0; col < size_t(t->ne[0]); ++col) {
-                const size_t outer = row / size_t(t->ne[1]);
-                const size_t index = offset + (col * t->nb[0] + (row % size_t(t->ne[1])) * t->nb[1] +
-                    (outer % size_t(t->ne[2])) * t->nb[2] + (outer / size_t(t->ne[2])) * t->nb[3]) / source_element;
+        const size_t width = size_t(t->ne[0]);
+        for (size_t row = 0; row < count / width; ++row) {
+            const size_t outer = row / size_t(t->ne[1]);
+            const size_t row_offset = (row % size_t(t->ne[1])) * t->nb[1] +
+                (outer % size_t(t->ne[2])) * t->nb[2] + (outer / size_t(t->ne[2])) * t->nb[3];
+            if (t->nb[0] == source_element) {
+                const size_t index = offset + row_offset / source_element;
+                if (index > output->values->size() || width > output->values->size() - index) {
+                    return bytes_result::failure(conversion_error("Retained view exceeds producer"));
+                }
+                const auto * source = output->values->data() + index;
+                auto * target = packed.data() + row * width * target_element;
+                if (type == GGML_TYPE_F16) { std::memcpy(target, source, width * 2); }
+                else { convert_host_floats(source, GGML_TYPE_F16, target, GGML_TYPE_F32, width, false); }
+                continue;
+            }
+            for (size_t col = 0; col < width; ++col) {
+                const size_t index = offset + (col * t->nb[0] + row_offset) / source_element;
                 if (index >= output->values->size()) { return bytes_result::failure(conversion_error("Retained view exceeds producer")); }
                 const auto half = (*output->values)[index].bits;
                 const size_t out = (row * size_t(t->ne[0]) + col) * target_element;
@@ -149,18 +170,33 @@ result<std::vector<uint8_t>> materialize(const ggml_tensor * t, enum ggml_type t
             const size_t offset = r * t->nb[1];
             if (offset > raw.size() || t->nb[1] > raw.size() - offset) { return bytes_result::failure(conversion_error("Quantized row exceeds allocation")); }
             traits->to_float(raw.data() + offset, row.data(), t->ne[0]);
-            for (size_t col = 0; col < row.size(); ++col) {
-                if (!std::isfinite(row[col]) || std::fabs(row[col]) > 65504.0f) { return bytes_result::failure(conversion_error("Invalid quantized FP16 weight")); }
-                const auto half = ggml_fp32_to_fp16(row[col]);
-                std::memcpy(packed.data() + (r * row.size() + col) * 2, &half, 2);
+            if (!convert_host_floats(row.data(), GGML_TYPE_F32, packed.data() + r * row.size() * 2,
+                                     GGML_TYPE_F16, row.size(), true)) {
+                return bytes_result::failure(conversion_error("Invalid quantized FP16 weight"));
             }
         }
         return bytes_result::success(std::move(packed));
     }
-    for (size_t row = 0; row < count / size_t(t->ne[0]); ++row) {
-        for (size_t col = 0; col < size_t(t->ne[0]); ++col) {
-            const size_t r1 = row % size_t(t->ne[1]), outer = row / size_t(t->ne[1]);
-            const size_t offset = col * t->nb[0] + r1 * t->nb[1] + (outer % size_t(t->ne[2])) * t->nb[2] + (outer / size_t(t->ne[2])) * t->nb[3];
+    const size_t width = size_t(t->ne[0]);
+    for (size_t row = 0; row < count / width; ++row) {
+        const size_t r1 = row % size_t(t->ne[1]), outer = row / size_t(t->ne[1]);
+        const size_t row_offset = r1 * t->nb[1] + (outer % size_t(t->ne[2])) * t->nb[2] +
+            (outer / size_t(t->ne[2])) * t->nb[3];
+        if (t->nb[0] == source_element) {
+            if (row_offset > raw.size() || width > (raw.size() - row_offset) / source_element) {
+                return bytes_result::failure(conversion_error("Source stride exceeds allocation"));
+            }
+            const auto * source = raw.data() + row_offset;
+            auto * target = packed.data() + row * width * target_element;
+            // Same-type mask copies preserve -infinity; numerical packing validates separately.
+            if (t->type == type) { std::memcpy(target, source, width * source_element); }
+            else if (!convert_host_floats(source, t->type, target, type, width, validate)) {
+                return bytes_result::failure(conversion_error("Nonfinite or overflowing FP16 boundary value", t));
+            }
+            continue;
+        }
+        for (size_t col = 0; col < width; ++col) {
+            const size_t offset = col * t->nb[0] + row_offset;
             const size_t out = (row * size_t(t->ne[0]) + col) * target_element;
             if (offset > raw.size() || source_element > raw.size() - offset) { return bytes_result::failure(conversion_error("Source stride exceeds allocation")); }
             if (t->type == type) { std::memcpy(packed.data() + out, raw.data() + offset, source_element); continue; }
@@ -221,6 +257,10 @@ const fp16_bits * retained_fp16(const ggml_tensor * t, const std::vector<pending
     if (!ggml_is_contiguous(t)) { return nullptr; }
     const auto * output = retained_storage(t, pending);
     if (!output) { return nullptr; }
+    if (tensor_audit_enabled()) {
+        profile_record("QAIRT_PROFILE_HOST_READ {\"producer\":" + profile_quote(ggml_get_name(output->tensor)) +
+            ",\"source\":" + profile_quote(ggml_get_name(t)) + ",\"usage\":\"direct_fp16_graph_handoff\"}");
+    }
     const size_t element = ggml_type_size(t->type);
     const size_t offset = reinterpret_cast<uintptr_t>(t->data) - reinterpret_cast<uintptr_t>(output->tensor->data);
     return offset % element ? nullptr : output->values->data() + offset / element;
@@ -232,9 +272,9 @@ result<std::vector<fp16_bits>> backend_context::pack(const ggml_tensor * t, cons
     if (!bytes.ok()) { return packed_result::failure(bytes.error()); }
     std::vector<fp16_bits> values(bytes.value().size() / 2);
     std::memcpy(values.data(), bytes.value().data(), bytes.value().size());
-    if (runtime_->config().validate_numerics) { for (const auto half : values) {
-        if (!std::isfinite(ggml_fp16_to_fp32(half.bits))) { return packed_result::failure(conversion_error("Nonfinite FP16 input")); }
-    } }
+    if (runtime_->config().validate_numerics && !finite_host_fp16(values.data(), values.size())) {
+        return packed_result::failure(conversion_error("Nonfinite FP16 input"));
+    }
     return packed_result::success(std::move(values));
 }
 
@@ -242,10 +282,10 @@ result<std::vector<uint8_t>> backend_context::numerical_bytes(const ggml_tensor 
     return materialize(t, GGML_TYPE_F16, pending, runtime_->config().validate_numerics);
 }
 result<std::vector<uint8_t>> backend_context::mask_bytes(const ggml_tensor * t, const std::vector<pending_output> & pending) const {
-    return materialize(t,t->type,pending);
+    return materialize(t,t->type,pending,true,"mask_preparation");
 }
 result<std::vector<float>> backend_context::float_parameters(const ggml_tensor * t, const std::vector<pending_output> & pending) const {
-    auto bytes = materialize(t, GGML_TYPE_F32, pending);
+    auto bytes = materialize(t, GGML_TYPE_F32, pending,true,"rope_frequency_calculation");
     if (!bytes.ok()) { return result<std::vector<float>>::failure(bytes.error()); }
     std::vector<float> values(bytes.value().size()/sizeof(float));
     std::memcpy(values.data(),bytes.value().data(),bytes.value().size());
@@ -288,6 +328,12 @@ enum ggml_status backend_context::compute(ggml_cgraph * graph) {
     for (int i = 0; i < count; ++i) {
         const auto * t = nodes[i];
         if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE) || metadata_op(t->op)) { continue; }
+        if (runtime_->config().lm_head_fp16 && fp16_head_supported(t)) {
+            if (!readable_tensor(t) || !readable_tensor(t->src[0]) || !readable_tensor(t->src[1])) {
+                return fail(conversion_error("Unsupported LM-head buffer",t));
+            }
+            continue;
+        }
         if (!primitive_supported(t) || !readable_tensor(t)) {
             GGML_LOG_ERROR("qairt: admission failed for %s, op=%s, supported=%d, readable=%d\n", ggml_get_name(t), ggml_op_name(t->op), int(primitive_supported(t)), int(readable_tensor(t)));
             return fail(conversion_error("Unsupported operation, layout or output buffer", t));
@@ -300,17 +346,27 @@ enum ggml_status backend_context::compute(ggml_cgraph * graph) {
         const size_t bytes = workspace(t);
         if (bytes > staging_limit || dense_bytes(t) > staging_limit - bytes) { return fail(conversion_error("Operation exceeds staging budget", t)); }
     }
+    const size_t factor = runtime_->config().graph_size_factor;
+    const size_t partition_node_limit = 128 * factor;
+    const size_t partition_tensor_limit = 1024 * factor;
+    const size_t partition_staging_limit = staging_limit * factor;
     const auto observable = observable_outputs(graph);
     std::vector<pending_output> pending;
     pending.reserve(128);
     for (int i = 0; i < count;) {
         if (!(nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) || metadata_op(nodes[i]->op)) { ++i; continue; }
+        if (runtime_->config().lm_head_fp16 && fp16_head_supported(nodes[i])) {
+            auto executed = run_fp16_head(nodes[i],pending);
+            if (!executed.ok()) { return fail(executed.error()); }
+            ++i; continue;
+        }
         const int partition_begin = i;
         size_t operations = 0;
         std::vector<ggml_tensor *> partition;
         size_t budget = 0, peak_workspace = 0, tensor_budget = 0;
-        while (i < count && partition.size() < 128) {
+        while (i < count && partition.size() < partition_node_limit) {
             auto * candidate = nodes[i];
+            if (runtime_->config().lm_head_fp16 && fp16_head_supported(candidate)) { break; }
             if (!(candidate->flags & GGML_TENSOR_FLAG_COMPUTE)) { ++i; continue; }
             bool host_dependency = false;
             if (candidate->op == GGML_OP_ROPE && candidate->src[2]) {
@@ -322,11 +378,11 @@ enum ggml_status backend_context::compute(ggml_cgraph * graph) {
             }
             if (host_dependency) { break; }
             if (!metadata_op(candidate->op)) {
-                const size_t tensors = partition_tensor_cost(candidate);
+                const size_t tensors = partition_tensor_cost(candidate, partition_tensor_limit);
                 if (tensors > partition_tensor_limit - tensor_budget) { break; }
                 const size_t next_workspace = std::max(peak_workspace, workspace(candidate));
                 const size_t bytes = dense_bytes(candidate);
-                if (next_workspace > staging_limit || bytes > staging_limit - next_workspace || budget > staging_limit - next_workspace - bytes) { break; }
+                if (next_workspace > partition_staging_limit || bytes > partition_staging_limit - next_workspace || budget > partition_staging_limit - next_workspace - bytes) { break; }
                 peak_workspace = next_workspace;
                 budget += bytes;
                 tensor_budget += tensors;
@@ -354,32 +410,24 @@ enum ggml_status backend_context::compute(ggml_cgraph * graph) {
             }
             continue;
         }
-        std::unordered_set<const ggml_tensor *> needed = observable;
+        std::unordered_set<const ggml_tensor *> required = observable;
         for (int next = i; next < count; ++next) {
             if (!(nodes[next]->flags & GGML_TENSOR_FLAG_COMPUTE)) { continue; }
-            for (const auto * source : nodes[next]->src) { mark_observable(source, needed); }
+            for (const auto * source : nodes[next]->src) { mark_observable(source, required); }
         }
-        // APP_READ checkpoints preserve FP16 rounding across QNN's arithmetic rewrites.
-        for (const auto * node : partition) {
-            if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_RMS_NORM &&
-                node->op != GGML_OP_NORM && node->op != GGML_OP_ROPE) { continue; }
-            needed.insert(node);
-            for (const auto * source : {node->src[0], node->op == GGML_OP_MUL_MAT ? node->src[1] : nullptr}) {
-                for (size_t depth = 0; source && depth < 32; ++depth) {
-                    needed.insert(source);
-                    if (metadata_op(source->op)) { source = source->view_src; }
-                    else if (source->op == GGML_OP_CONT || source->op == GGML_OP_DUP) { source = source->src[0]; }
-                    else { break; }
-                }
-            }
-        }
+        std::vector<uint32_t> export_reasons;
         std::vector<bool> exports;
+        export_reasons.reserve(partition.size());
         exports.reserve(partition.size());
         for (const auto * node : partition) {
-            exports.push_back(runtime_->config().validate_numerics || needed.count(node) ||
-                node->op == GGML_OP_SET_ROWS || node->op == GGML_OP_CPY);
+            const bool side_effect = node->op == GGML_OP_SET_ROWS || node->op == GGML_OP_CPY;
+            // Export public results, later graph inputs and persistent state. Validation does not add graph outputs.
+            const uint32_t reason = (observable.count(node) ? 1U : 0U) |
+                (required.count(node) && !observable.count(node) ? 2U : 0U) | (side_effect ? 4U : 0U);
+            export_reasons.push_back(reason);
+            exports.push_back(reason != 0);
         }
-        const auto executed = run_partition(partition, exports, pending);
+        const auto executed = run_partition(partition, exports, export_reasons, pending);
         if (!executed.ok()) { return fail(executed.error()); }
     }
     // Materialize public/CPU exits and side effects; partition-only exits stay FP16.

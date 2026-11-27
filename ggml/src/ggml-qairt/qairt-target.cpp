@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <array>
+#include <charconv>
 #include <HTP/QnnHtpDevice.h>
 #include <HTP/QnnHtpGraph.h>
 
@@ -40,8 +41,18 @@ status config_parser::validate(const runtime_config & config) {
     if (config.target != target_kind::htp && config.target != target_kind::gpu && config.target != target_kind::cpu) {
         return status::failure(host_error(error_stage::configuration, "target", "Invalid target", config.target));
     }
+    if (config.graph_size_factor != 1 && config.graph_size_factor != 2 && config.graph_size_factor != 4 &&
+        config.graph_size_factor != 8 && config.graph_size_factor != 16) {
+        return status::failure(host_error(error_stage::configuration, "GGML_QAIRT_GRAPH_SIZE_FACTOR", "Expected 1, 2, 4, 8 or 16", config.target));
+    }
+    if (config.lm_head_fp16 && config.target != target_kind::htp) {
+        return status::failure(host_error(error_stage::configuration,"GGML_QAIRT_LM_HEAD_FP16","FP16 LM head requires HTP",config.target));
+    }
     if (config.enable_w4fp16 && config.target != target_kind::htp) {
         return status::failure(host_error(error_stage::configuration, "GGML_QAIRT_W4FP16", "W4FP16 requires HTP", config.target));
+    }
+    if (config.residual_sum && config.target != target_kind::htp) {
+        return status::failure(host_error(error_stage::configuration, "GGML_QAIRT_RESIDUAL_SUM", "Residual sum requires HTP", config.target));
     }
     if (config.app_write_weights && config.enable_w4fp16) {
         return status::failure(host_error(error_stage::configuration, "GGML_QAIRT_APP_WRITE_WEIGHTS", "HTP BW_FLOAT_BLOCK weights require STATIC tensors", config.target));
@@ -63,10 +74,13 @@ result<runtime_config> config_parser::from_environment() {
     const wchar_t * directory = _wgetenv(L"GGML_QAIRT_LIBRARY_DIR");
     if (directory) { config.library_directory = directory; }
     for (const auto & option : { std::make_pair("GGML_QAIRT_PROFILE", &config.enable_profile),
+                                std::make_pair("GGML_QAIRT_TIMING", &config.enable_timing),
+                                std::make_pair("GGML_QAIRT_LM_HEAD_FP16", &config.lm_head_fp16),
                                 std::make_pair("GGML_QAIRT_DIAGNOSTICS", &config.verbose_diagnostics),
                                 std::make_pair("GGML_QAIRT_VALIDATE", &config.validate_numerics),
                                 std::make_pair("GGML_QAIRT_W4FP16", &config.enable_w4fp16),
                                 std::make_pair("GGML_QAIRT_APP_WRITE_WEIGHTS", &config.app_write_weights),
+                                std::make_pair("GGML_QAIRT_RESIDUAL_SUM", &config.residual_sum),
                                 std::make_pair("GGML_QAIRT_SHARE_WEIGHT_GRAPHS", &config.share_weight_graphs),
                                 std::make_pair("GGML_QAIRT_SHARED_CONTEXT", &config.shared_context) }) {
         const char * value = std::getenv(option.first);
@@ -75,6 +89,13 @@ result<runtime_config> config_parser::from_environment() {
             return result<runtime_config>::failure(host_error(error_stage::configuration, option.first, "Expected 0 or 1"));
         }
         *option.second = std::string_view(value) == "1";
+    }
+    if (const char * value = std::getenv("GGML_QAIRT_GRAPH_SIZE_FACTOR")) {
+        const std::string_view text(value);
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), config.graph_size_factor);
+        if (parsed.ec != std::errc() || parsed.ptr != text.data() + text.size()) {
+            return result<runtime_config>::failure(host_error(error_stage::configuration, "GGML_QAIRT_GRAPH_SIZE_FACTOR", "Expected 1, 2, 4, 8 or 16"));
+        }
     }
     auto checked = validate(config);
     if (!checked.ok()) { return result<runtime_config>::failure(checked.error()); }
