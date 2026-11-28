@@ -1,15 +1,50 @@
 # QAIRT backend
 
-Normal llama.cpp library and CLI execution is supported for the Qwen3-0.6B checkpoint. See [native library and CLI usage](../../../docs/backend/QAIRT-native.md) for runtime setup, query commands and public API configuration.
+The registered backend supports native llama.cpp library, CLI and server execution for the Qwen3-0.6B checkpoint on Windows ARM64 with QAIRT 2.52.0.261104. HTP is enabled; CPU/GPU QNN target adapters remain disabled. CPU execution remains available through the ordinary GGML scheduler and singleton fallback.
 
-Current connected-graph checkpoint: shared qairt-partition.cpp lowering joins operators, branches, layout transforms and KV ScatterNd. Block 27 plus final norm/scale execute once per shape profile in --fused Qwen3 validation. Numerical QNN tensors are FP16 by default. Opt-in `GGML_QAIRT_W4FP16=1` supplies native block-quantized Q4_0/Q4_1 projection weights with FP16 activations and outputs. Functional suites pass; model local/intermediate accuracy remains unresolved. See docs/backend/QAIRT.md.
+QNN graphs are prepared/finalized at first use of each structural/shape/weight-generation cache key, then reused. Representative llama.cpp warmup can prepare common prefill/decode shapes. This branch uses runtime preparation, not context binaries. STATIC weight identity and generation remain part of cache keys; compatible graphs do not share weights across model blocks.
 
+## Standard CPU behavior
 
-The registered ggml-qairt backend now supports expanded FP16 HTP recipes for projections, normalization/scales, residuals, SiLU/SwiGLU, RoPE, masked Softmax, grouped attention, Gather and KV ScatterNd. By default, numerical QNN tensors use FP16; index/control tensors use SDK-required integer types. GPU/CPU target policies remain architecturally present but disabled.
+ARM64 NEON conversion, direct FP16 output copies, and persistent four-participant copying are standard. The caller plus three lazy workers copy large disjoint buffers; small and overlapping copies remain serial. Thread creation failure falls back to serial execution. Backend ownership ensures workers are joined before DLL teardown. Activation packing/conversion remains serial NEON: eight participants and parallel packing did not show a repeatable decode gain.
 
-See [runtime W4FP16 weights](../../../docs/backend/QAIRT-w4fp16.md) for initialization repacking, native tensor layout and qualification limits.
+F32 export storage is reused across synchronous calls. Contiguous retained FP16 views use one copy/conversion. Cache-key storage is reserved once per tensor inventory. Bounds, aliasing, weight-generation and retained-output lifetime checks remain active.
 
-See [current build, support, ownership and accuracy status](../../../docs/backend/QAIRT.md). The M2 Full FP16 checkpoint builds on Windows ARM64 and passes all 14 QAIRT CTests. All 28 Qwen3 blocks are covered by the per-block hybrid fixture, with identical 20-token greedy output against the FP16-emulated CPU reference. Numerical accuracy exceptions, CPU fallbacks and fixture limits remain documented.
+## Environment options
+
+Set options before backend discovery/model loading. Configuration is captured once per process. Boolean runtime options accept only 0 or 1.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| GGML_QAIRT_DEVICE | HTP | Select target policy; HTP currently enabled |
+| GGML_QAIRT_LIBRARY_DIR | Unset; required | Absolute SDK DLL directory |
+| GGML_QAIRT_W4FP16 | 1 | Repack eligible Q4_0/Q4_1 projection weights once; FP16 activations/outputs |
+| GGML_QAIRT_SHARED_CONTEXT | 1 | Share QNN context across cached graphs; 0 isolates contexts |
+| GGML_QAIRT_GRAPH_SIZE_FACTOR | 1 | Partition limits scaled by 1, 2, 4, 8 or 16 |
+| GGML_QAIRT_LM_HEAD_FP16 | 0 | Optional FP16 STATIC LM-head sidecar and HTP projection |
+| GGML_QAIRT_RESIDUAL_SUM | 0 | Optional residual Add decomposition; changes compiled topology |
+| GGML_QAIRT_VALIDATE | 0 | Additional finite-value and numerical checks |
+| GGML_QAIRT_DIAGNOSTICS | 0 | Initialization/partition metadata and QNN DEBUG logging |
+| GGML_QAIRT_PROFILE | 0 | Basic QNN profile handle/event count |
+| GGML_QAIRT_TIMING | 0 | Timestamp trace and derived CPU/QNN phase totals |
+| GGML_QAIRT_PROFILE_DETAILED | 0 | Detailed QNN execution events and graph/node metadata |
+| GGML_QAIRT_PROFILE_OPTRACE | 0 | Optrace capture; also enables detailed profiling |
+| GGML_QAIRT_OPTRACE_GRAPHS | Unset; all | Comma-separated exact graph names for Optrace |
+| GGML_QAIRT_OPTRACE_DIR | Unset; required for Optrace | Absolute serialized-profile output directory |
+| GGML_QAIRT_PROFILE_CAPTURE_TRIGGER | Unset; capture enabled | Capture detailed execution only while this file exists |
+| GGML_QAIRT_TENSOR_AUDIT | 0 | Tensor roles/origins and host-read/export metadata |
+
+Detailed-profile, Optrace and tensor-audit switches enable only when their value is exactly 1. Graph metadata/tensor audit can run at preparation independently of the execution trigger. Without tracing/profiling/audit/diagnostics, no diagnostic dumps, comparison reports or execution timestamps are emitted. QNN logs WARN by default; real errors and cleanup failures remain visible.
+
+Removed experiment options: GGML_QAIRT_HOST_THREADS, GGML_QAIRT_HOST_PARALLEL_PACKING, GGML_QAIRT_APP_WRITE_WEIGHTS and GGML_QAIRT_SHARE_WEIGHT_GRAPHS. They are no longer parsed. GGML_QAIRT_MEMORY_PROBE has no source consumer in this branch.
+
+## Feature and qualification notes
+
+HTP recipes cover projections, normalization/scales, residuals, SiLU/SwiGLU, RoPE, masked Softmax, grouped-attention decomposition, Gather and KV ScatterNd. Numerical activations/intermediates are FP16; index/control tensors use SDK-required integer types. Eligible W4 weights use native block-quantized STATIC QNN tensors. Other weights use FP16 conversion. The optional LM head keeps a separate FP16 sidecar.
+
+Graph sizing and residual/LM-head options remain configurable because gains depend on shape, memory and numerical behavior. The cache budget is 4 GiB of logical retained STATIC/RoPE payload and 512 entries; it is not a measurement of HTP/PD allocation. Shared-context graph allocations live until contextFree and cannot be reclaimed by individual eviction.
+
+Current performance and replay checks are documented in QAIRT_CPU_cleanup.md in the project report directory. The 1e-5 teacher-forced replay budget is a change-specific qualifier, not proof of CPU FP32 equivalence. Historical validation below describes earlier milestones and must not be treated as a current all-tests-pass claim.
 
 ## Historical M0 runtime-core record
 

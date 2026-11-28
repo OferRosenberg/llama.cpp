@@ -305,7 +305,7 @@ static void weight_reuse_test(ggml_backend_dev_t device) {
     CHECK(backend); if (!backend) { return; }
     const auto config = config_parser::from_environment(); CHECK(config.ok());
     if (!config.ok()) { return; }
-    CHECK(config.value().app_write_weights && !config.value().enable_w4fp16);
+    CHECK(!config.value().enable_w4fp16);
     auto wc_a = context(), wc_b = context(), c = context();
     auto * a = ggml_new_tensor_2d(wc_a.get(),GGML_TYPE_Q4_0,32,16);
     auto * b = ggml_new_tensor_2d(wc_b.get(),GGML_TYPE_Q4_0,32,16);
@@ -338,24 +338,18 @@ static void weight_reuse_test(ggml_backend_dev_t device) {
         if(!decoded.ok()){return;}
         std::vector<float> actual(32),expected(32);ggml_backend_tensor_get(use_b?y_b:y_a,actual.data(),0,actual.size()*4);
         for(size_t token=0;token<2;++token){for(size_t row=0;row<16;++row){expected[token*16+row]=ggml_fp16_to_fp32(decoded.value()[row*32+token].bits);}}
-        accuracy(actual,expected,use_b?"dynamic weight B":"dynamic weight A");
+        accuracy(actual,expected,use_b?"static weight B":"static weight A");
     }
     const auto fn=reinterpret_cast<ggml_backend_qairt_get_stats_t>(ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(device),"ggml_backend_qairt_get_stats"));
     CHECK(fn);if(!fn){return;}
     ggml_backend_qairt_stats stats {};CHECK(fn(backend.get(),&stats));
-    CHECK(stats.preparations==(config.value().share_weight_graphs?1:3));
-    CHECK(stats.cache_hits==(config.value().share_weight_graphs?3:1) && stats.executions==4);
-    std::printf("APP_WRITE A/B/A/mutation: preparations=%llu hits=%llu executions=%llu sharing=%d\n",(unsigned long long)stats.preparations,(unsigned long long)stats.cache_hits,(unsigned long long)stats.executions,config.value().share_weight_graphs);
+    CHECK(stats.preparations==3);
+    CHECK(stats.cache_hits==1 && stats.executions==4);
+    std::printf("STATIC A/B/A/mutation: preparations=%llu hits=%llu executions=%llu\n",(unsigned long long)stats.preparations,(unsigned long long)stats.cache_hits,(unsigned long long)stats.executions);
 }
 
 int main(int argc, char ** argv) {
     ggml_log_set(logger, nullptr);
-    const char * app_write = std::getenv("GGML_QAIRT_APP_WRITE_WEIGHTS");
-    const std::string saved_app_write = app_write ? app_write : "";
-    const char * sharing = std::getenv("GGML_QAIRT_SHARE_WEIGHT_GRAPHS");
-    const std::string saved_sharing = sharing ? sharing : "";
-    _putenv_s("GGML_QAIRT_APP_WRITE_WEIGHTS", "0");
-    _putenv_s("GGML_QAIRT_SHARE_WEIGHT_GRAPHS", "0");
     const char * old_target = std::getenv("GGML_QAIRT_DEVICE");
     const std::string saved_target = old_target ? old_target : "";
     _putenv_s("GGML_QAIRT_DEVICE", "HTP");
@@ -370,13 +364,6 @@ int main(int argc, char ** argv) {
     const auto enabled = config_parser::from_environment(); CHECK(enabled.ok() && enabled.value().enable_w4fp16);
     _putenv_s("GGML_QAIRT_W4FP16", "0");
     const auto disabled = config_parser::from_environment(); CHECK(disabled.ok() && !disabled.value().enable_w4fp16);
-    _putenv_s("GGML_QAIRT_APP_WRITE_WEIGHTS", "1");
-    _putenv_s("GGML_QAIRT_W4FP16", "1"); CHECK(!config_parser::from_environment().ok());
-    _putenv_s("GGML_QAIRT_W4FP16", "0");
-    _putenv_s("GGML_QAIRT_SHARE_WEIGHT_GRAPHS", "1"); CHECK(config_parser::from_environment().ok());
-    _putenv_s("GGML_QAIRT_APP_WRITE_WEIGHTS", "0"); CHECK(!config_parser::from_environment().ok());
-    _putenv_s("GGML_QAIRT_APP_WRITE_WEIGHTS", saved_app_write.c_str());
-    _putenv_s("GGML_QAIRT_SHARE_WEIGHT_GRAPHS", saved_sharing.c_str());
     _putenv_s("GGML_QAIRT_W4FP16", saved_flag.c_str());
     _wputenv_s(L"GGML_QAIRT_LIBRARY_DIR", saved_directory.c_str());
     _putenv_s("GGML_QAIRT_DEVICE", saved_target.c_str());
@@ -394,7 +381,7 @@ int main(int argc, char ** argv) {
     CHECK(device != nullptr);
     if (device && argc == 2 && std::strcmp(argv[1],"--weight-reuse") == 0) {
         weight_reuse_test(device);
-        std::printf("QAIRT APP_WRITE: %d checks, %d failures\n",checks,failures);
+        std::printf("QAIRT STATIC weight reuse: %d checks, %d failures\n",checks,failures);
         return failures ? 1 : 0;
     }
     if (device && argc == 2 && (std::strcmp(argv[1],"--w4fp16") == 0 || std::strcmp(argv[1],"--q41") == 0)) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qairt-graph.h"
+#include "qairt-host.h"
 #include "qairt-lowering.h"
 #include "qairt-weights.h"
 #include "qairt-lm-head.h"
@@ -100,6 +101,9 @@ private:
     status run_fp16_head(ggml_tensor * tensor, std::vector<pending_output> & pending);
     ggml_backend_t cpu_backend_ = nullptr;
     std::shared_ptr<runtime_owner> runtime_;
+    host_executor host_workers_;
+    // Reuse F32 export storage across synchronous executions.
+    std::vector<uint8_t> output_staging_;
     std::shared_ptr<context_owner> shared_context_;
     uint64_t next_graph_name_ = 0;
     std::vector<std::unique_ptr<prepared_run>> cache_;

@@ -3,6 +3,12 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <algorithm>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
@@ -11,6 +17,14 @@
 
 namespace ggml::qairt {
 namespace {
+
+thread_local host_executor * active_executor = nullptr;
+thread_local bool inside_host_job = false;
+struct host_job_scope {
+    bool previous = inside_host_job;
+    host_job_scope() noexcept { inside_host_job = true; }
+    ~host_job_scope() { inside_host_job = previous; }
+};
 
 float scalar_value(const uint8_t * input, ggml_type type) noexcept {
     if (type == GGML_TYPE_F32) {
@@ -46,6 +60,113 @@ void load_floats(const uint8_t * input, ggml_type type, float32x4_t & low, float
 #endif
 
 } // namespace
+
+struct host_executor::implementation {
+    explicit implementation(unsigned count) : threads(std::max(1u, std::min(count, 16u))) {}
+    ~implementation() { stop(); }
+    const unsigned threads;
+    std::mutex dispatch, mutex;
+    std::condition_variable ready, finished;
+    std::vector<std::thread> workers;
+    bool stopping = false;
+    size_t epoch = 0, pending = 0, count = 0, lanes = 1;
+    std::function<void(size_t, size_t)> function;
+    std::exception_ptr error;
+
+    void stop() noexcept {
+        { std::lock_guard<std::mutex> lock(mutex); stopping = true; }
+        ready.notify_all();
+        for (auto & worker : workers) { if (worker.joinable()) { worker.join(); } }
+        workers.clear();
+    }
+    void run(size_t lane) noexcept {
+        const bool previous = inside_host_job;
+        inside_host_job = true;
+        try {
+            if (lane < lanes) {
+                // Quotient/remainder avoids overflow in count * lane.
+                const size_t width = count / lanes, extra = count % lanes;
+                const size_t begin = lane * width + std::min(lane, extra);
+                function(begin, begin + width + (lane < extra));
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!error) { error = std::current_exception(); }
+        }
+        inside_host_job = previous;
+    }
+    bool start() {
+        if (!workers.empty() || threads == 1) { return true; }
+        try {
+            for (size_t lane = 1; lane < threads; ++lane) {
+                workers.emplace_back([this, lane] {
+                    size_t seen = 0;
+                    std::unique_lock<std::mutex> lock(mutex);
+                    for (;;) {
+                        ready.wait(lock, [&] { return stopping || epoch != seen; });
+                        if (stopping) { return; }
+                        seen = epoch;
+                        lock.unlock(); run(lane); lock.lock();
+                        if (--pending == 0) { finished.notify_one(); }
+                    }
+                });
+            }
+        } catch (...) {
+            stop();
+            stopping = false;
+            // Resource exhaustion falls back to serial execution.
+            return false;
+        }
+        return true;
+    }
+};
+
+host_executor::host_executor(unsigned threads) : state_(std::make_unique<implementation>(threads)) {}
+host_executor::~host_executor() = default;
+
+void host_executor::for_ranges(size_t count, size_t minimum_chunk,
+                               const std::function<void(size_t, size_t)> & function) {
+    if (!count) { return; }
+    auto & state = *state_;
+    minimum_chunk = std::max(size_t(1), minimum_chunk);
+    if (inside_host_job || state.threads == 1 || count / minimum_chunk < 2) { host_job_scope scope; function(0, count); return; }
+    std::lock_guard<std::mutex> dispatch(state.dispatch);
+    if (!state.start()) { host_job_scope scope; function(0, count); return; }
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.function = function; state.error = nullptr;
+        state.count = count; state.lanes = std::min(size_t(state.threads), count / minimum_chunk);
+        state.pending = state.workers.size(); ++state.epoch;
+    }
+    state.ready.notify_all(); state.run(0);
+    std::unique_lock<std::mutex> lock(state.mutex);
+    state.finished.wait(lock, [&] { return state.pending == 0; });
+    const auto error = state.error;
+    state.function = {};
+    lock.unlock();
+    if (error) { std::rethrow_exception(error); }
+}
+
+host_execution_scope::host_execution_scope(host_executor & executor) noexcept : previous_(active_executor) {
+    active_executor = &executor;
+}
+host_execution_scope::~host_execution_scope() { active_executor = previous_; }
+
+void host_memmove(void * target, const void * source, size_t bytes) noexcept {
+    if (!bytes || target == source) { return; }
+    const auto a = reinterpret_cast<uintptr_t>(target), b = reinterpret_cast<uintptr_t>(source);
+    const bool overlap = a >= b ? a - b < bytes : b - a < bytes;
+    if (active_executor && !overlap && bytes >= 512 * 1024) {
+        try {
+            active_executor->for_ranges(bytes, 256 * 1024, [&](size_t begin, size_t end) {
+                std::memcpy(static_cast<uint8_t *>(target) + begin,
+                            static_cast<const uint8_t *>(source) + begin, end - begin);
+            });
+            return;
+        } catch (...) { /* A completed failed dispatch can be safely copied again. */ }
+    }
+    std::memmove(target, source, bytes);
+}
 
 bool host_neon_enabled() noexcept {
 #if QAIRT_HOST_NEON

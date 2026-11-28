@@ -260,6 +260,7 @@ std::string profile_quote(const std::string & text) {
 }
 
 void profile_record(const std::string & text) {
+    if (!profile_metadata_enabled()) { return; }
     std::fprintf(stderr, "%s\n", text.c_str());
 }
 

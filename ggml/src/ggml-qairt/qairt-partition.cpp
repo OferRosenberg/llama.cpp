@@ -70,7 +70,7 @@ class partition_builder final {
 public:
     partition_builder(prepared_run & entry, const std::vector<ggml_tensor *> & nodes, const tensor_inventory & inventory,
                       std::function<std::vector<fp16_bits>(const ggml_tensor *)> pack,
-                      const std::vector<pending_output> & pending, const std::vector<bool> & exports, const std::vector<uint32_t> & export_reasons, bool w4fp16, bool app_write_weights, bool residual_sum) : w4fp16_(w4fp16), app_write_weights_(app_write_weights), residual_sum_(residual_sum), entry_(entry), nodes_(nodes), inventory_(inventory), pack_(std::move(pack)), pending_(pending), exports_(exports), export_reasons_(export_reasons) {
+                      const std::vector<pending_output> & pending, const std::vector<bool> & exports, const std::vector<uint32_t> & export_reasons, bool w4fp16, bool residual_sum) : w4fp16_(w4fp16), residual_sum_(residual_sum), entry_(entry), nodes_(nodes), inventory_(inventory), pack_(std::move(pack)), pending_(pending), exports_(exports), export_reasons_(export_reasons) {
         for (const auto * t : nodes) { members_[t] = true; }
     }
     void lower() {
@@ -197,7 +197,7 @@ private:
     }
     tensor_id external(const ggml_tensor * t, partition_input_kind kind, size_t node, std::vector<uint32_t> shape) {
         const auto dtype = (kind == partition_input_kind::indices || kind == partition_input_kind::scatter_indices) ? QNN_DATATYPE_INT_32 : QNN_DATATYPE_FLOAT_16;
-        const bool weight = !app_write_weights_ && kind == partition_input_kind::numerical && constant_tensor(t,pending_);
+        const bool weight = kind == partition_input_kind::numerical && constant_tensor(t,pending_);
         tensor_spec spec {"input"+std::to_string(next_tensor_++),weight ? QNN_TENSOR_TYPE_STATIC : QNN_TENSOR_TYPE_APP_WRITE,dtype,std::move(shape)};
         tensor_id id;
         if (weight) {
@@ -364,7 +364,6 @@ private:
         const auto restored=transpose(rotated,{0,2,1,3});reshape(restored,shape,y);
     }
     bool w4fp16_ = false;
-    bool app_write_weights_ = false;
     bool residual_sum_ = false;
     prepared_run & entry_;
     const std::vector<ggml_tensor *> & nodes_;
@@ -383,7 +382,11 @@ private:
 status backend_context::run_partition(const std::vector<ggml_tensor *> & nodes,const std::vector<bool> & exports,const std::vector<uint32_t> & export_reasons,std::vector<pending_output> & pending) {
     try {
         tensor_inventory inventory(nodes, size_t(1024) * runtime_->config().graph_size_factor);
-        std::vector<uint64_t> key {0x504152544954494fULL,5,uint64_t(runtime_->config().residual_sum),uint64_t(runtime_->config().enable_w4fp16),uint64_t(runtime_->config().app_write_weights),uint64_t(runtime_->config().share_weight_graphs),nodes.size(),inventory.tensors.size()};
+        std::vector<uint64_t> key {0x504152544954494fULL,6,uint64_t(runtime_->config().residual_sum),uint64_t(runtime_->config().enable_w4fp16),nodes.size(),inventory.tensors.size()};
+        // Reserve once for fixed tensor metadata plus the optional weight identity.
+        const size_t words_per_tensor = 3 + 8 + sizeof(nodes.front()->op_params) / 4 +
+            sizeof(nodes.front()->src) / sizeof(nodes.front()->src[0]) + 1 + 5;
+        key.reserve(key.size() + exports.size() + inventory.tensors.size() * words_per_tensor);
         for (bool exported : exports) { key.push_back(exported); }
         for (const auto * t:inventory.tensors) {
             key.push_back(t->op);key.push_back(t->type);key.push_back(t->view_offs);
@@ -391,7 +394,7 @@ status backend_context::run_partition(const std::vector<ggml_tensor *> & nodes,c
             for(size_t i=0;i<sizeof(t->op_params)/4;++i){uint32_t word;std::memcpy(&word,reinterpret_cast<const uint8_t *>(t->op_params)+i*4,4);key.push_back(word);}
             for(const auto * source:t->src){const auto found=inventory.slots.find(source);key.push_back(found==inventory.slots.end()?SIZE_MAX:found->second);}
             const auto parent=inventory.slots.find(t->view_src);key.push_back(parent==inventory.slots.end()?SIZE_MAX:parent->second);
-            if(constant_tensor(t,pending) && !runtime_->config().share_weight_graphs) {
+            if(constant_tensor(t,pending)) {
                 const auto buffer=t->view_src?t->view_src->buffer:t->buffer;const auto * allocation=static_cast<const buffer_context *>(buffer->context);
                 key.push_back(1);key.push_back(allocation->identity);key.push_back(allocation->generation);
                 key.push_back(reinterpret_cast<uintptr_t>(t->data)-reinterpret_cast<uintptr_t>(allocation->storage));
@@ -410,7 +413,7 @@ status backend_context::run_partition(const std::vector<ggml_tensor *> & nodes,c
             } else { graph_context = checked(context_owner::create(runtime_)); }
             const auto graph_name = runtime_->config().shared_context ? "connected_partition_" + std::to_string(++next_graph_name_) : "connected_partition";
             fresh->graph=checked(graph_owner::create(std::move(graph_context),graph_name));
-            partition_builder builder(*fresh,nodes,inventory,[&](const ggml_tensor * t){return checked(pack(t,pending));},pending,exports,export_reasons,runtime_->config().enable_w4fp16,runtime_->config().app_write_weights,runtime_->config().residual_sum);
+            partition_builder builder(*fresh,nodes,inventory,[&](const ggml_tensor * t){return checked(pack(t,pending));},pending,exports,export_reasons,runtime_->config().enable_w4fp16,runtime_->config().residual_sum);
             builder.lower();
             if(!reserve_cache(fresh->static_bytes)){throw partition_error("Static partition payload exceeds cache limit");}
             const auto finalization_start = std::chrono::steady_clock::now();

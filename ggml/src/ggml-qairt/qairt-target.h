@@ -11,11 +11,9 @@ namespace ggml::qairt {
 struct runtime_config {
     target_kind target = target_kind::htp;
     std::filesystem::path library_directory;
-    bool enable_w4fp16 = false;
-    bool app_write_weights = false;
+    bool enable_w4fp16 = true;
     bool residual_sum = false;
-    bool share_weight_graphs = false;
-    bool shared_context = false;
+    bool shared_context = true;
     bool validate_numerics = false;
     bool enable_profile = false;
     bool enable_timing = false;

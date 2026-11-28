@@ -116,7 +116,7 @@ enum ggml_status buffer_init_tensor(ggml_backend_buffer_t b, ggml_tensor * t) {
 }
 void buffer_set(ggml_backend_buffer_t b, ggml_tensor * t, const void * data, size_t offset, size_t size) {
     GGML_ASSERT(checked_access(b, t, offset, size) && (data || !size));
-    if (size) { std::memmove(static_cast<uint8_t *>(t->data) + offset, data, size); }
+    if (size) { host_memmove(static_cast<uint8_t *>(t->data) + offset, data, size); }
     static_cast<buffer_context *>(b->context)->touch();
     weight_written(b,t,offset,size);
 }

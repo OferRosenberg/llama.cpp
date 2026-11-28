@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <unordered_set>
@@ -63,14 +62,21 @@ std::vector<uint8_t> output_bytes(const pending_output & output) {
     }
     return bytes;
 }
-void commit_outputs(const std::vector<pending_output> & pending, ggml_backend_qairt_stats & stats) {
+void commit_outputs(const std::vector<pending_output> & pending, ggml_backend_qairt_stats & stats,
+                    std::vector<uint8_t> & staging) {
     for (const auto & output : pending) {
         if (tensor_audit_enabled()) {
             profile_record("QAIRT_PROFILE_HOST_COMMIT {\"producer\":" + profile_quote(ggml_get_name(output.tensor)) +
                 ",\"op\":" + profile_quote(ggml_op_name(output.tensor->op)) + ",\"usage\":\"write_ggml_buffer\"}");
         }
-        auto bytes = output_bytes(output);
-        ggml_backend_tensor_set(output.tensor, bytes.data(), 0, bytes.size());
+        if (output.tensor->type == GGML_TYPE_F16) {
+            ggml_backend_tensor_set(output.tensor, output.values->data(), 0, dense_bytes(output.tensor));
+        } else {
+            staging.resize(dense_bytes(output.tensor));
+            convert_host_floats(output.values->data(), GGML_TYPE_F16, staging.data(), GGML_TYPE_F32,
+                                output.values->size(), false);
+            ggml_backend_tensor_set(output.tensor, staging.data(), 0, staging.size());
+        }
         ++stats.materialized_outputs;
     }
 }
@@ -117,6 +123,15 @@ result<std::vector<uint8_t>> materialize(const ggml_tensor * t, enum ggml_type t
         }
         const size_t offset = (reinterpret_cast<uintptr_t>(t->data) - reinterpret_cast<uintptr_t>(output->tensor->data)) / source_element;
         std::vector<uint8_t> packed(count * target_element);
+        if (ggml_is_contiguous(t)) {
+            if (offset > output->values->size() || count > output->values->size() - offset) {
+                return bytes_result::failure(conversion_error("Retained view exceeds producer"));
+            }
+            const auto * source = output->values->data() + offset;
+            if (type == GGML_TYPE_F16) { host_memmove(packed.data(), source, packed.size()); }
+            else { convert_host_floats(source, GGML_TYPE_F16, packed.data(), GGML_TYPE_F32, count, false); }
+            return bytes_result::success(std::move(packed));
+        }
         const size_t width = size_t(t->ne[0]);
         for (size_t row = 0; row < count / width; ++row) {
             const size_t outer = row / size_t(t->ne[1]);
@@ -184,7 +199,7 @@ result<std::vector<uint8_t>> materialize(const ggml_tensor * t, enum ggml_type t
             (outer / size_t(t->ne[2])) * t->nb[3];
         if (t->nb[0] == source_element) {
             if (row_offset > raw.size() || width > (raw.size() - row_offset) / source_element) {
-                return bytes_result::failure(conversion_error("Source stride exceeds allocation"));
+                return bytes_result::failure(conversion_error("Source stride exceeds allocation", t));
             }
             const auto * source = raw.data() + row_offset;
             auto * target = packed.data() + row * width * target_element;
@@ -198,7 +213,7 @@ result<std::vector<uint8_t>> materialize(const ggml_tensor * t, enum ggml_type t
         for (size_t col = 0; col < width; ++col) {
             const size_t offset = col * t->nb[0] + row_offset;
             const size_t out = (row * size_t(t->ne[0]) + col) * target_element;
-            if (offset > raw.size() || source_element > raw.size() - offset) { return bytes_result::failure(conversion_error("Source stride exceeds allocation")); }
+            if (offset > raw.size() || source_element > raw.size() - offset) { return bytes_result::failure(conversion_error("Source stride exceeds allocation", t)); }
             if (t->type == type) { std::memcpy(packed.data() + out, raw.data() + offset, source_element); continue; }
             float value;
             if (t->type == GGML_TYPE_F32) { std::memcpy(&value, raw.data() + offset, 4); }
@@ -217,36 +232,6 @@ result<std::vector<uint8_t>> materialize(const ggml_tensor * t, enum ggml_type t
     return bytes_result::success(std::move(packed));
 }
 
-std::vector<uint64_t> structural_key(const ggml_tensor * t, bool constant) {
-    std::vector<uint64_t> key { uint64_t(t->op), uint64_t(constant) };
-    const ggml_tensor * operands[] = {t, t->src[0], t->src[1]};
-    for (const auto * value : operands) {
-        key.push_back(value != nullptr);
-        if (!value) { continue; }
-        key.push_back(value->type);
-        for (size_t i = 0; i < GGML_MAX_DIMS; ++i) { key.push_back(value->ne[i]); key.push_back(value->nb[i]); }
-    }
-    if (rowwise_type(t->op)) {
-        uint32_t parameter; std::memcpy(&parameter, t->op_params, sizeof(parameter)); key.push_back(parameter);
-        if (t->op == GGML_OP_SOFT_MAX) {
-            std::memcpy(&parameter, reinterpret_cast<const uint8_t *>(t->op_params) + sizeof(float), sizeof(parameter)); key.push_back(parameter);
-        }
-    }
-    if (silu_op(t)) { key.push_back(uint64_t(ggml_get_unary_op(t))); }
-    for (size_t i = 0; i < sizeof(t->op_params) / sizeof(uint32_t); ++i) {
-        uint32_t word; std::memcpy(&word, reinterpret_cast<const uint8_t *>(t->op_params) + i * sizeof(word), sizeof(word)); key.push_back(word);
-    }
-    key.push_back(4); // FP16 connected recipe version.
-
-    if (constant) {
-        const auto * source = t->src[0];
-        auto b = source->view_src ? source->view_src->buffer : source->buffer;
-        const auto * allocation = static_cast<const buffer_context *>(b->context);
-        key.push_back(allocation->identity); key.push_back(allocation->generation);
-        key.push_back(reinterpret_cast<uintptr_t>(source->data) - reinterpret_cast<uintptr_t>(allocation->storage));
-    }
-    return key;
-}
 }
 
 bool pending_alias(const ggml_tensor * t, const std::vector<pending_output> & pending) {
@@ -310,6 +295,7 @@ bool backend_context::reserve_cache(size_t additional, const prepared_run * keep
 }
 
 enum ggml_status backend_context::compute(ggml_cgraph * graph) {
+    host_execution_scope host_scope(host_workers_);
     auto fail = [&](const qairt_error & e) {
         GGML_LOG_ERROR("qairt: %s: %s (QNN error %llu)\n", e.operation.c_str(), e.message.c_str(), (unsigned long long)e.qnn_error.value_or(0));
         invalidate();
@@ -394,7 +380,7 @@ enum ggml_status backend_context::compute(ggml_cgraph * graph) {
         if (partition.empty()) { return fail(conversion_error("Cannot form a bounded partition")); }
         // A singleton cannot amortize QNN staging and graph dispatch.
         if (operations == 1) {
-            commit_outputs(pending, stats_);
+            commit_outputs(pending, stats_, output_staging_);
             pending.clear();
             if (!cpu_backend_) { cpu_backend_ = ggml_backend_cpu_init(); }
             if (!cpu_backend_) { return fail(conversion_error("CPU backend unavailable for singleton partition")); }
@@ -436,7 +422,7 @@ enum ggml_status backend_context::compute(ggml_cgraph * graph) {
         if (runtime_->config().validate_numerics || observable.count(output.tensor) ||
             output.tensor->op == GGML_OP_SET_ROWS || output.tensor->op == GGML_OP_CPY) { external.push_back(std::move(output)); }
     }
-    commit_outputs(external, stats_);
+    commit_outputs(external, stats_, output_staging_);
     if (runtime_->config().enable_profile) {
         auto events = runtime_->profile_event_count();
         if (events.ok()) { GGML_LOG_INFO("qairt: basic profile events: %u\n", events.value()); }
