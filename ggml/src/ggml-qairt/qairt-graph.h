@@ -6,24 +6,41 @@
 namespace ggml::qairt {
 
 class graph_owner;
+struct restored_tensor {
+    tensor_spec spec;
+    tensor_id id;
+};
+struct restored_graph {
+    std::string name;
+    std::vector<restored_tensor> inputs, outputs;
+};
 class context_owner final {
 public:
     context_owner(const context_owner &) = delete;
     context_owner & operator=(const context_owner &) = delete;
     context_owner(context_owner &&) = delete;
     context_owner & operator=(context_owner &&) = delete;
-    static result<std::shared_ptr<context_owner>> create(std::shared_ptr<runtime_owner> runtime);
+    static result<std::shared_ptr<context_owner>> create(std::shared_ptr<runtime_owner> runtime, bool enable_export = false);
+    static result<std::shared_ptr<context_owner>> restore(std::shared_ptr<runtime_owner> runtime,
+        std::shared_ptr<const std::vector<uint8_t>> binary, uint64_t * api_time_us = nullptr);
+    result<std::vector<uint8_t>> export_binary() const;
+    bool imported() const noexcept { return bool(binary_); }
     Qnn_ContextHandle_t handle() const noexcept { return context_.get(); }
     std::shared_ptr<runtime_owner> runtime() const noexcept { return runtime_; }
     status close();
 private:
     friend class graph_owner;
+    friend class execution_binding;
     context_owner() = default;
     Qnn_ErrorHandle_t close_raw() noexcept;
     static void dispose(context_owner * owner) noexcept;
     std::shared_ptr<runtime_owner> runtime_;
     unique_qnn_handle<context_tag> context_;
+    std::shared_ptr<const std::vector<uint8_t>> binary_;
     uint32_t active_graphs_ = 0;
+    uint32_t unfinished_graphs_ = 0;
+    uint32_t active_bindings_ = 0;
+    bool enable_export_ = false;
     bool admitted_ = false;
 };
 
@@ -53,6 +70,7 @@ class execution_binding;
 class graph_owner final {
 public:
     static result<std::shared_ptr<graph_owner>> create(std::shared_ptr<context_owner> context, std::string name);
+    static result<std::shared_ptr<graph_owner>> restore(std::shared_ptr<context_owner> context, const restored_graph & metadata);
     ~graph_owner() noexcept;
     result<tensor_id> register_tensor(tensor_spec spec);
     result<tensor_id> register_tensor(tensor_spec spec, buffer_view_const payload);

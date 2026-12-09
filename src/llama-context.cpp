@@ -1,12 +1,15 @@
 #include "llama-context.h"
+#include "llama-qairt-profile.h"
 
 #include "ggml.h"
+#include "ggml-qairt.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -512,12 +515,24 @@ llama_context::llama_context(
                 if (ggml_backend_set_n_threads_fn) {
                     set_n_threads_fns.emplace_back(backend.get(), ggml_backend_set_n_threads_fn);
                 }
-                auto timing_begin = reinterpret_cast<void (*)(uint32_t)>(
-                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_inference_timing_begin"));
-                auto timing_end = reinterpret_cast<void (*)()>(
-                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_inference_timing_end"));
-                if (timing_begin && timing_end) {
-                    inference_timing_fns.push_back({timing_begin, timing_end});
+                auto cache_control = reinterpret_cast<qairt_cache_control_t>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_qairt_cache_control"));
+                const bool model_on_qairt = std::any_of(model.devices.begin(),model.devices.end(),[](const auto & device) {
+                    auto reg = ggml_backend_dev_backend_reg(device.dev);
+                    return reg && std::strcmp(ggml_backend_reg_name(reg),"QAIRT")==0;
+                });
+                if(cache_control && model_on_qairt) {
+                    auto get_profile = reinterpret_cast<ggml_backend_qairt_get_profile_t>(ggml_backend_reg_get_proc_address(reg,"ggml_backend_qairt_get_profile"));
+                    ggml_backend_qairt_profile profile {};
+                    if (get_profile && get_profile(backend.get(),&profile)) {
+                        if (cparams.n_seq_max != 1 || !cparams.causal_attn || cparams.embeddings || cparams.n_ctx_seq != profile.kv_tokens ||
+                            cparams.n_ubatch < profile.prefill_tokens || model.n_gpu_layers() < int(hparams.n_layer_all) ||
+                            hparams.is_swa_any() || llm_arch_is_recurrent(model.arch)) {
+                            throw std::runtime_error("fixed QAIRT generation requires a fully offloaded causal decoder, one sequence, -c 512 and -ub >= 64");
+                        }
+                        cparams.qairt_prefill_tokens = profile.prefill_tokens;
+                        LLAMA_LOG_INFO("qairt cache: fixed profiles: prefill=%u, decode=1, KV=%u\n",profile.prefill_tokens,profile.kv_tokens);
+                    }
+                    qairt_cache_fns.emplace_back(backend.get(),cache_control);
                 }
             }
         }
@@ -635,6 +650,9 @@ llama_context::llama_context(
         for (int i = 0; i < n_vocab; ++i) {
             sampling.token_ids_full_vocab[i] = i;
         }
+    }
+    if (!model.no_alloc() && cparams.qairt_prefill_tokens && !prepare_qairt(cparams.qairt_prefill_tokens,1,1)) {
+        throw std::runtime_error("failed to prepare fixed QAIRT profiles");
     }
 }
 
@@ -1842,9 +1860,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto computational = ubatch;
+    if (cparams.qairt_prefill_tokens) {
+        try { computational = llama_qairt_pad_batch(ubatch,cparams.qairt_prefill_tokens); }
+        catch (const std::invalid_argument & error) {
+            LLAMA_LOG_ERROR("%s: %s\n",__func__,error.what()); ret=GGML_STATUS_FAILED; return nullptr;
+        }
+    }
+    const auto gparams = graph_params(res, computational, mctx, gtype);
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    const bool graph_reused = !graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams);
+    if (graph_reused) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
@@ -1888,12 +1914,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
-        res->set_inputs(&ubatch);
+        res->set_inputs(&computational);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, graph_reused);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2153,17 +2179,75 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp) {
-    struct timing_scope {
-        const std::vector<inference_timing_hooks> & hooks;
-        timing_scope(const std::vector<inference_timing_hooks> & hooks, uint32_t tokens) : hooks(hooks) {
-            for (const auto & hook : hooks) { hook.begin(tokens); }
+bool llama_context::prepare_qairt(uint32_t n_tokens, uint32_t n_outputs, uint32_t n_decode) {
+    // Memory fitting builds metadata-only models. Their weights have no backing storage.
+    if(model.no_alloc() || qairt_cache_fns.empty()){return true;}
+    auto * kv=dynamic_cast<llama_kv_cache *>(memory.get());
+    if(!kv || cparams.n_seq_max!=1 || !cparams.causal_attn || !sampling.samplers.empty() ||
+       !n_tokens || n_tokens>(cparams.qairt_prefill_tokens ? cparams.n_ctx : cparams.n_ubatch) || !n_outputs || n_outputs>n_tokens || n_decode>cparams.n_ctx) {
+        LLAMA_LOG_ERROR("%s: selected cache preparation requires a single-sequence causal KV graph without backend sampling\n",__func__);
+        return false;
+    }
+    const auto used=uint32_t(std::max(llama_pos(0),memory->seq_pos_max(0)+1));
+    if(used>cparams.n_ctx || n_tokens>cparams.n_ctx-used || (!cparams.qairt_prefill_tokens && n_decode>cparams.n_ctx-used-n_tokens)){return false;}
+    std::vector<std::array<uint32_t,3>> profiles;
+    auto add=[&](uint32_t tokens,uint32_t outputs,uint32_t extent) {
+        const std::array<uint32_t,3> profile {tokens,outputs,kv->profile_n_kv(extent)};
+        if(std::find(profiles.begin(),profiles.end(),profile)==profiles.end()){profiles.push_back(profile);}
+    };
+    if (cparams.qairt_prefill_tokens) {
+        add(cparams.qairt_prefill_tokens,1,cparams.n_ctx_seq);
+        add(1,1,cparams.n_ctx_seq);
+    } else {
+        add(n_tokens,n_outputs,used+n_tokens);
+        for(uint32_t i=1;i<=n_decode;++i){add(1,1,used+n_tokens+i);}
+    }
+    if(!std::all_of(qairt_cache_fns.begin(),qairt_cache_fns.end(),[](const auto & hook){return hook.second(hook.first,GGML_QAIRT_CACHE_READY);})) {
+        if(used && !qairt_ready_profiles.empty()) {
+            LLAMA_LOG_ERROR("%s: QAIRT source weights changed; clear KV memory before preparing the new weight generation\n", __func__);
+            return false;
         }
-        ~timing_scope() {
-            for (auto it = hooks.rbegin(); it != hooks.rend(); ++it) { it->end(); }
+        qairt_ready_profiles.clear();
+    }
+    if(std::all_of(profiles.begin(),profiles.end(),[&](const auto & p){return std::find(qairt_ready_profiles.begin(),qairt_ready_profiles.end(),p)!=qairt_ready_profiles.end();})) {
+        return true;
+    }
+    synchronize();
+    auto control=[&](int action) {
+        bool success=true;for(const auto & backend:qairt_cache_fns){success=backend.second(backend.first,action)&&success;}return success;
+    };
+    auto sweep=[&]() {
+        for(const auto & profile:profiles) {
+            auto mctx=kv->init_profile(profile[2]);
+            auto * gf=graph_reserve(profile[0],1,profile[1],mctx.get(),false,nullptr,true);
+            if(!gf){return false;}
+            for(int i=0;i<ggml_backend_sched_get_n_splits(sched.get());++i) {
+                ggml_backend_t backend=nullptr;auto * split=ggml_backend_sched_get_split_graph(sched.get(),i,&backend);
+                if(!split){return false;}
+                const auto hook=std::find_if(qairt_cache_fns.begin(),qairt_cache_fns.end(),[&](const auto & h){return h.first==backend;});
+                if(hook!=qairt_cache_fns.end() && ggml_backend_graph_compute(backend,split)!=GGML_STATUS_SUCCESS){return false;}
+            }
         }
-    } timing(inference_timing_fns, static_cast<uint32_t>(batch_inp.tokens.size()));
+        return true;
+    };
+    if(!control(GGML_QAIRT_CACHE_DESCRIBE) || !sweep() || !control(GGML_QAIRT_CACHE_RESOLVE) || !sweep() || !control(GGML_QAIRT_CACHE_FINISH)) {
+        control(GGML_QAIRT_CACHE_ABORT);qairt_ready_profiles.clear();return false;
+    }
+    qairt_ready_profiles=std::move(profiles);
+    ggml_backend_sched_reset(sched.get());
+    for(auto & res:gf_res_prev){res->reset();}
+    gf_res_prev_active=nullptr;
+    return true;
+}
 
+int llama_context::decode(const llama_batch_ext & batch_inp) {
+    if(!qairt_cache_fns.empty() && !batch_inp.tokens.empty()) {
+        uint32_t outputs=0;for(const auto & token:batch_inp.tokens){outputs+=token.output || cparams.embeddings;}
+        if (cparams.qairt_prefill_tokens && outputs > 1) {
+            LLAMA_LOG_ERROR("%s: fixed QAIRT profiles currently support one output row per logical batch\n",__func__); return -2;
+        }
+        if(!prepare_qairt(uint32_t(batch_inp.tokens.size()),std::max(uint32_t(1),outputs),1)){return -2;}
+    }
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2279,7 +2363,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     llama_memory_context_ptr mctx;
 
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, cparams.qairt_prefill_tokens ? cparams.qairt_prefill_tokens : cparams.n_ubatch, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -3035,7 +3119,7 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes, bool allocate) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
@@ -3081,7 +3165,9 @@ ggml_cgraph * llama_context::graph_reserve(
     this->n_outputs = save_n_outputs;
 
     // initialize scheduler with the specified graph
-    if (split_only) {
+    if (allocate) {
+        if (!ggml_backend_sched_alloc_graph(sched.get(),gf)) { return nullptr; }
+    } else if (split_only) {
         if (sizes) {
             ggml_backend_sched_reserve_size(sched.get(), gf, sizes);
         } else {
@@ -3121,7 +3207,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.samplers    =*/ sampling.samplers,
-        /*.n_outputs   =*/ n_outputs,
+        /*.n_outputs   =*/ cparams.qairt_prefill_tokens ? 1 : n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
     };
@@ -3148,7 +3234,8 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
 
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
-                   bool   batched) {
+                   bool   batched,
+                   bool   graph_reused) {
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
@@ -3165,6 +3252,18 @@ ggml_status llama_context::graph_compute(
         set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
     }
 
+    // A reused graph already passed this preflight; prepare_qairt still guards source generations and KV profiles.
+    if(!qairt_cache_fns.empty() && !graph_reused) {
+        bool ready=true;
+        for(const auto & hook:qairt_cache_fns){ready=hook.second(hook.first,GGML_QAIRT_CACHE_PROBE)&&ready;}
+        for(int i=0;i<ggml_backend_sched_get_n_splits(sched.get()) && ready;++i) {
+            ggml_backend_t backend=nullptr;auto * split=ggml_backend_sched_get_split_graph(sched.get(),i,&backend);
+            const auto hook=std::find_if(qairt_cache_fns.begin(),qairt_cache_fns.end(),[&](const auto & h){return h.first==backend;});
+            if(hook!=qairt_cache_fns.end()){ready=split && ggml_backend_graph_compute(backend,split)==GGML_STATUS_SUCCESS;}
+        }
+        for(const auto & hook:qairt_cache_fns){hook.second(hook.first,GGML_QAIRT_CACHE_END_PROBE);}
+        if(!ready){LLAMA_LOG_ERROR("%s: QAIRT profile requires preparation before execution\n",__func__);return GGML_STATUS_FAILED;}
+    }
     copy_experts.reset();
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
@@ -4879,6 +4978,18 @@ struct ggml_cgraph * llama_graph_reserve(
     return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get());
 }
 
+uint32_t llama_qairt_prefill_capacity(const llama_context * ctx) {
+    return ctx ? ctx->get_cparams().qairt_prefill_tokens : 0;
+}
+
+bool llama_qairt_cache_enabled(const llama_context * ctx) {
+    return ctx && ctx->qairt_cache_enabled();
+}
+
+int32_t llama_prepare_qairt(llama_context * ctx, uint32_t n_tokens, uint32_t n_outputs, uint32_t n_decode) {
+    return ctx && ctx->prepare_qairt(n_tokens,n_outputs,n_decode) ? 0 : -1;
+}
+
 // llama adapter API
 
 int32_t llama_set_adapters_lora(
@@ -5246,3 +5357,5 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
 }
+
+ggml_backend_sched_t llama_internal_get_sched(llama_context * ctx) { return ctx ? ctx->get_sched() : nullptr; }

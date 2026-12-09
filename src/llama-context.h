@@ -10,6 +10,7 @@
 #include "llama-moe-cache.h"
 
 #include "ggml-cpp.h"
+#include "ggml-qairt.h"
 #include "ggml-opt.h"
 
 #include <array>
@@ -59,6 +60,12 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+    bool prepare_qairt(uint32_t n_tokens, uint32_t n_outputs, uint32_t n_decode);
+    bool qairt_cache_enabled() const {
+        for (const auto & hook : qairt_cache_fns) { if (hook.second(hook.first,GGML_QAIRT_CACHE_QUERY)) { return true; } }
+        return false;
+    }
+
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -278,11 +285,11 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute(ggml_cgraph * gf, bool batched, bool graph_reused = false);
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr, bool allocate = false);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -446,11 +453,9 @@ private:
 
     std::vector<std::pair<ggml_backend_t, ggml_backend_set_n_threads_t>> set_n_threads_fns;
 
-    struct inference_timing_hooks {
-        void (*begin)(uint32_t);
-        void (*end)();
-    };
-    std::vector<inference_timing_hooks> inference_timing_fns;
+    using qairt_cache_control_t = bool (*)(ggml_backend_t,int);
+    std::vector<std::pair<ggml_backend_t,qairt_cache_control_t>> qairt_cache_fns;
+    std::vector<std::array<uint32_t,3>> qairt_ready_profiles;
 
     // pointers and buffer types used for the compute buffer of each backend
     std::vector<ggml_backend_t>             backend_ptrs;
@@ -518,3 +523,5 @@ private:
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
 };
+
+LLAMA_API ggml_backend_sched_t llama_internal_get_sched(llama_context * ctx);

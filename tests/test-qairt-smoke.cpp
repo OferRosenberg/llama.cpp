@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cerrno>
 #include <HTP/QnnHtpDevice.h>
+#include <HTP/QnnHtpGraph.h>
 
 using namespace ggml::qairt;
 
@@ -38,17 +39,25 @@ static void test_configuration() {
     auto separate = config_parser::from_environment();
     CHECK(separate.ok() && !separate.value().shared_context);
     _putenv_s("GGML_QAIRT_SHARED_CONTEXT", "");
-    for (const char * value : {"0", "3", "32", "-1", "+2", "2x", " 2", "2 ", "999999999999"}) {
+    _putenv_s("GGML_QAIRT_SINGLE_GRAPH", "invalid");
+    CHECK(!config_parser::from_environment().ok());
+    _putenv_s("GGML_QAIRT_SINGLE_GRAPH", "0");
+    for (const char * value : {"0", "-1", "+2", "2x", " 2", "2 ", "4294967296", "999999999999"}) {
         _putenv_s("GGML_QAIRT_GRAPH_SIZE_FACTOR", value);
         CHECK(!config_parser::from_environment().ok());
     }
-    for (uint32_t factor : {1u, 2u, 4u, 8u, 16u}) {
+    for (uint32_t factor : {1u, 2u, 3u, 4u, 8u, 16u, 17u, 32u, UINT32_MAX}) {
         _putenv_s("GGML_QAIRT_GRAPH_SIZE_FACTOR", std::to_string(factor).c_str());
         const auto parsed = config_parser::from_environment();
         CHECK(parsed.ok() && parsed.value().graph_size_factor == factor);
     }
+    _putenv_s("GGML_QAIRT_SINGLE_GRAPH", "1");
+    _putenv_s("GGML_QAIRT_GRAPH_SIZE_FACTOR", "invalid");
+    auto single = config_parser::from_environment();
+    CHECK(single.ok() && single.value().single_graph && single.value().graph_size_factor == 16);
     _putenv_s("GGML_QAIRT_GRAPH_SIZE_FACTOR", "");
-    CHECK(config_parser::from_environment().value().graph_size_factor == 1);
+    _putenv_s("GGML_QAIRT_SINGLE_GRAPH", "");
+    CHECK(config_parser::from_environment().value().single_graph);
     auto htp = config_parser::parse_target("HTP");
     CHECK(htp.ok());
     if (htp.ok()) { CHECK(htp.value() == target_kind::htp); }
@@ -62,14 +71,19 @@ static void test_configuration() {
         CHECK(!config_parser::parse_target(token).ok());
     }
     runtime_config config;
+    config.persistent_cache = cache_mode::off;
     CHECK(config.target == target_kind::htp);
     CHECK(!config_parser::validate(config).ok());
     config.library_directory = "relative";
     CHECK(!config_parser::validate(config).ok());
     config.library_directory = "C:\\QNN";
     CHECK(config_parser::validate(config).ok());
-    config.graph_size_factor = 3;
+    config.graph_size_factor = 0;
+    CHECK(config_parser::validate(config).ok());
+    config.single_graph = false;
     CHECK(!config_parser::validate(config).ok());
+    config.graph_size_factor = 3;
+    CHECK(config_parser::validate(config).ok());
     config.graph_size_factor = 1;
     CHECK(target_catalog::describe(target_kind::htp).adapter_enabled);
     CHECK(!target_catalog::describe(target_kind::gpu).adapter_enabled);
@@ -121,6 +135,11 @@ struct runtime_test_access {
     }
     static result<std::shared_ptr<runtime_owner>> runtime(std::shared_ptr<api_domain> domain, bool profile = false) {
         runtime_config config;
+        config.single_graph = false;
+        config.graph_size_factor = 1;
+        config.residual_sum = false;
+        config.lm_head_fp16 = false;
+        config.persistent_cache = cache_mode::off;
         config.library_directory = "C:\\QNN";
         config.enable_profile = profile;
         return runtime_factory::create(std::make_shared<const runtime_config>(config), std::move(domain));
@@ -135,6 +154,9 @@ struct fake_state {
     int executions = 0;
     int tensor_index = 0;
     int free_calls = 0;
+    int power_created = 0;
+    int power_set = 0;
+    int power_destroyed = 0;
     std::vector<int> teardown;
     std::vector<fp16_bits> weight;
 };
@@ -155,7 +177,9 @@ static Qnn_ErrorHandle_t fake_device(Qnn_LogHandle_t, const QnnDevice_Config_t *
 static Qnn_ErrorHandle_t fake_profile(Qnn_BackendHandle_t, QnnProfile_Level_t, Qnn_ProfileHandle_t * out) {
     *out = &fake_handles[3]; return fake_code(error_stage::profile_create);
 }
-static Qnn_ErrorHandle_t fake_context(Qnn_BackendHandle_t, Qnn_DeviceHandle_t, const QnnContext_Config_t **, Qnn_ContextHandle_t * out) {
+static Qnn_ErrorHandle_t fake_context(Qnn_BackendHandle_t, Qnn_DeviceHandle_t, const QnnContext_Config_t ** configs, Qnn_ContextHandle_t * out) {
+    // Burst/RPC must not change M2's context preparation configuration.
+    CHECK(configs == nullptr);
     *out = &fake_handles[4]; return fake_code(error_stage::context_create);
 }
 static Qnn_ErrorHandle_t fake_log_free(Qnn_LogHandle_t) { fake.teardown.push_back(0); return QNN_SUCCESS; }
@@ -173,6 +197,11 @@ static Qnn_ErrorHandle_t fake_events(Qnn_ProfileHandle_t, const QnnProfile_Event
 }
 static Qnn_ErrorHandle_t fake_graph(Qnn_ContextHandle_t, const char *, const QnnGraph_Config_t ** configs, Qnn_GraphHandle_t * out) {
     CHECK(configs && configs[0] && !configs[1]);
+    if (configs && configs[0]) {
+        CHECK(configs[0]->option == QNN_GRAPH_CONFIG_OPTION_CUSTOM);
+        const auto * precision = static_cast<const QnnHtpGraph_CustomConfig_t *>(configs[0]->customConfig);
+        CHECK(precision->option == QNN_HTP_GRAPH_CONFIG_OPTION_PRECISION && precision->precision == QNN_PRECISION_FLOAT16);
+    }
     *out = &fake_handles[4]; return fake_code(error_stage::graph_create);
 }
 static Qnn_ErrorHandle_t fake_tensor(Qnn_GraphHandle_t, Qnn_Tensor_t * tensor) {
@@ -213,11 +242,44 @@ static Qnn_ErrorHandle_t fake_execute(Qnn_GraphHandle_t, const Qnn_Tensor_t * in
     }
     return fake_code(error_stage::graph_execute);
 }
+static Qnn_ErrorHandle_t fake_power_create(uint32_t device, uint32_t core, uint32_t * id) {
+    CHECK(device == 0 && core == 0 && id);
+    *id = 123; ++fake.power_created; return QNN_SUCCESS;
+}
+static Qnn_ErrorHandle_t fake_power_destroy(uint32_t id) {
+    CHECK(id == 123); ++fake.power_destroyed; fake.teardown.push_back(5); return QNN_SUCCESS;
+}
+static Qnn_ErrorHandle_t fake_power_set(uint32_t id, const QnnHtpPerfInfrastructure_PowerConfig_t ** configs) {
+    CHECK(id == 123 && configs && configs[0] && configs[1] && configs[2] && !configs[3]);
+    if (configs && configs[0] && configs[1] && configs[2]) {
+        const auto & dcvs = configs[0]->dcvsV3Config;
+        CHECK(configs[0]->option == QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3);
+        CHECK(dcvs.contextId == id && dcvs.setDcvsEnable && !dcvs.dcvsEnable);
+        CHECK(dcvs.powerMode == QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE);
+        CHECK(dcvs.setSleepLatency && dcvs.sleepLatency == 40 && !dcvs.setSleepDisable);
+        CHECK(dcvs.setBusParams && dcvs.setCoreParams);
+        const auto max = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+        CHECK(dcvs.busVoltageCornerMin == max && dcvs.busVoltageCornerTarget == max && dcvs.busVoltageCornerMax == max);
+        CHECK(dcvs.coreVoltageCornerMin == max && dcvs.coreVoltageCornerTarget == max && dcvs.coreVoltageCornerMax == max);
+        CHECK(configs[1]->option == QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY && configs[1]->rpcControlLatencyConfig == 100);
+        CHECK(configs[2]->option == QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME && configs[2]->rpcPollingTimeConfig == 9999);
+    }
+    ++fake.power_set; return QNN_SUCCESS;
+}
+static Qnn_ErrorHandle_t fake_infrastructure(const QnnDevice_Infrastructure_t * out) {
+    static QnnHtpDevice_Infrastructure_t infrastructure {};
+    infrastructure.infraType = QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF;
+    infrastructure.perfInfra.createPowerConfigId = fake_power_create;
+    infrastructure.perfInfra.destroyPowerConfigId = fake_power_destroy;
+    infrastructure.perfInfra.setPowerConfig = fake_power_set;
+    *const_cast<QnnDevice_Infrastructure_t *>(out) = &infrastructure; return QNN_SUCCESS;
+}
 static QNN_INTERFACE_VER_TYPE fake_table() {
     QNN_INTERFACE_VER_TYPE table = QNN_INTERFACE_VER_TYPE_INIT;
     table.logCreate = fake_log; table.logFree = fake_log_free;
     table.backendCreate = fake_backend; table.backendFree = fake_backend_free;
     table.deviceCreate = fake_device; table.deviceFree = fake_device_free;
+    table.deviceGetInfrastructure = fake_infrastructure;
     table.profileCreate = fake_profile; table.profileFree = fake_profile_free; table.profileGetEvents = fake_events;
     table.contextCreate = fake_context; table.contextFree = fake_context_free;
     table.graphCreate = fake_graph; table.graphAddNode = fake_add;
@@ -239,7 +301,8 @@ static void test_runtime() {
     CHECK(context.value()->close().ok());
     CHECK(runtime.value()->close().ok());
     CHECK(runtime.value()->close().ok());
-    CHECK(fake.teardown == std::vector<int>({4, 3, 2, 1, 0}));
+    CHECK(fake.teardown == std::vector<int>({4, 3, 5, 2, 1, 0}));
+    CHECK(fake.power_created == 1 && fake.power_set == 1 && fake.power_destroyed == 1);
     CHECK(domain->statistics().acquired == 5 && domain->statistics().released == 5);
     for (auto stage : { error_stage::logging, error_stage::backend_create, error_stage::device_create, error_stage::profile_create }) {
         fake = {}; fake.inject_failure = true; fake.fail_stage = stage;

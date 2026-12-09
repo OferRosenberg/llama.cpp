@@ -116,7 +116,8 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+                   uint32_t   qairt_padding = 0);
 
     ~llama_kv_cache() = default;
 
@@ -130,6 +131,8 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
+    llama_memory_context_ptr init_profile(uint32_t used_tokens);
+    uint32_t profile_n_kv(uint32_t used_tokens) const;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
@@ -262,6 +265,9 @@ public:
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
 private:
+    uint32_t qairt_padding = 0;
+    uint32_t storage_size() const { return get_size() + qairt_padding; }
+
     const llama_model & model;
     const llama_hparams & hparams;
 
@@ -386,6 +392,9 @@ public:
     // used to create a full-cache context
     llama_kv_cache_context(
             llama_kv_cache * kv);
+
+    // Read-only selected preparation profile; never apply this context.
+    llama_kv_cache_context(llama_kv_cache * kv, uint32_t n_kv);
 
     // used to create an update context
     llama_kv_cache_context(

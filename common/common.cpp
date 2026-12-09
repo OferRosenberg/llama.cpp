@@ -1475,7 +1475,7 @@ bool common_warmup_profile(llama_context * ctx, int32_t n_tokens) {
             n_tokens, (prefill_end - start) / 1000.0, (decode_end - prefill_end) / 1000.0);
     return true;
 }
-common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
+common_init_result_ptr common_init_from_params(common_params & params, bool model_only, bool defer_qairt_profile_warmup) {
     common_init_result_ptr res(new common_init_result(params, model_only));
 
     llama_model * model = res->model();
@@ -1551,7 +1551,8 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
     }
 
     if (params.warmup && params.warmup_batch_size > 0) {
-        if (!common_warmup_profile(lctx, params.warmup_batch_size)) {
+        if (!(defer_qairt_profile_warmup && llama_qairt_cache_enabled(lctx)) &&
+            !common_warmup_profile(lctx, params.warmup_batch_size)) {
             throw std::runtime_error("failed to prepare initialization profile");
         }
         res->reset_samplers();

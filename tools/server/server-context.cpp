@@ -1305,7 +1305,7 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
-        llama_init = common_init_from_params(params_base);
+        llama_init = common_init_from_params(params_base, false, true);
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -1473,6 +1473,13 @@ private:
         slots.clear();
 
         ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
+        // The sequence-removal probe uses two tokens and can replace an imported profile family.
+        // Warm the selected workload last, so its host recipes and QNN resources remain ready.
+        if (llama_qairt_cache_enabled(ctx_tgt) && params_base.warmup && params_base.warmup_batch_size > 0 &&
+            !common_warmup_profile(ctx_tgt, params_base.warmup_batch_size)) {
+            SRV_ERR("%s", "failed to warm the selected QAIRT cache family\n");
+            return false;
+        }
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             SRV_WRN("%s", "speculative decoding not supported by this context\n");
         }
@@ -4031,7 +4038,9 @@ private:
 
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
-                        slot.stats.update_prompt_start();
+                        if (!llama_qairt_cache_enabled(ctx_tgt)) {
+                            slot.stats.update_prompt_start();
+                        }
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
@@ -4348,6 +4357,24 @@ private:
                         metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
+
+                        if (llama_qairt_cache_enabled(ctx_tgt)) {
+                            // Prepare after prefix reconciliation and before application inference timing.
+                            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                            const auto remaining = uint32_t(slot.task->n_tokens() - n_past);
+                            const auto used = uint32_t(std::max(llama_pos(0), llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), 0) + 1));
+                            const auto available = llama_n_ctx(ctx_tgt) - std::min(llama_n_ctx(ctx_tgt), used + remaining);
+                            const auto decode_tokens = std::min(available, uint32_t(std::max(1, slot.task->params.n_predict)));
+                            const auto outputs = slot.need_embd() ? remaining : uint32_t(1);
+                            if (slots.size() != 1 || spec || input_tokens.has_mtmd || !slot.lora.empty() ||
+                                (!llama_qairt_prefill_capacity(ctx_tgt) && remaining > uint32_t(n_batch)) ||
+                                llama_prepare_qairt(ctx_tgt, remaining, outputs, decode_tokens) != 0) {
+                                send_error(slot, "QAIRT cache preparation requires one supported text sequence within the context capacity", ERROR_TYPE_SERVER);
+                                slot.release();
+                                return;
+                            }
+                            slot.stats.update_prompt_start();
+                        }
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {

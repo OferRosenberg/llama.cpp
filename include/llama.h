@@ -1009,6 +1009,17 @@ extern "C" {
             struct llama_context * ctx,
               struct llama_batch   batch);
 
+    // Fixed prefill capacity, or zero when the context uses ordinary graph shapes.
+    LLAMA_API uint32_t llama_qairt_prefill_capacity(const struct llama_context * ctx);
+    // Whether this context uses the optional persistent QAIRT graph cache.
+    LLAMA_API bool llama_qairt_cache_enabled(const struct llama_context * ctx);
+
+    // Prepare selected QAIRT prefill/decode profiles without inference or KV mutation.
+    // Returns zero on success; a no-op without an active QAIRT preparation policy.
+    // Fixed profiles are prepared at context initialization even with disk caching disabled.
+    // Currently supports one causal token sequence and one requested output row.
+    LLAMA_API int32_t llama_prepare_qairt(struct llama_context * ctx, uint32_t n_tokens, uint32_t n_outputs, uint32_t n_decode);
+
     //
     // Extended batch API
     //

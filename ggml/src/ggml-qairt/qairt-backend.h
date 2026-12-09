@@ -6,6 +6,7 @@
 #include "qairt-weights.h"
 #include "qairt-lm-head.h"
 #include "ggml-qairt.h"
+#include "qairt-cache.h"
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -25,6 +26,7 @@ struct buffer_context {
     bool w4fp16 = false;
     bool diagnostics = false;
     bool lm_head_fp16 = false;
+    bool defer_sidecars = false;
     mutable std::mutex weights_mutex;
     std::unordered_map<size_t,buffer_weight> weights;
     std::unordered_map<size_t,fp16_head_upload> fp16_heads;
@@ -33,6 +35,7 @@ struct buffer_context {
 
 bool qairt_buffer(ggml_backend_buffer_t buffer) noexcept;
 bool readable_tensor(const ggml_tensor * tensor) noexcept;
+void prepare_weight_sidecar(const ggml_tensor * tensor);
 
 struct pending_output {
     ggml_tensor * tensor;
@@ -80,6 +83,20 @@ struct prepared_run {
     std::vector<tensor_id> outputs;
     size_t static_bytes = 0;
     std::unique_ptr<partition_data> partition;
+    cache_digest durable_key {};
+    size_t contract_nodes = 0, contract_slots = 0;
+};
+
+struct cache_session {
+    struct source_digest { std::vector<uint64_t> key; cache_digest digest; ggml_tensor tensor; };
+    std::vector<source_digest> sources;
+    std::vector<cache_digest> requested;
+    cache_digest family {};
+    ggml_backend_qairt_stats setup_stats {};
+    uint64_t prepare_start_us = 0, prepare_end_us = 0;
+    bool publish_needed = false;
+    std::string provider_build;
+    std::vector<std::pair<const buffer_context *,uint64_t>> generations;
 };
 
 class backend_context final {
@@ -89,8 +106,12 @@ public:
     backend_context(const backend_context &) = delete;
     backend_context & operator=(const backend_context &) = delete;
     ggml_status compute(ggml_cgraph * graph);
+    bool persistent_cache_enabled() const noexcept { return runtime_->config().cache_supported(); }
+    bool cache_control(int action);
     void invalidate() noexcept { cache_.clear(); shared_context_.reset(); }
-    ggml_backend_qairt_stats stats() const noexcept { return stats_; }
+    ggml_backend_qairt_stats stats() const noexcept {
+        auto stats=stats_;stats.context_binary_export_save_us=stats.context_binary_export_us+stats.context_binary_save_us;return stats;
+    }
 private:
     result<std::vector<fp16_bits>> pack(const ggml_tensor * tensor, const std::vector<pending_output> & pending) const;
     result<std::vector<uint8_t>> numerical_bytes(const ggml_tensor * tensor, const std::vector<pending_output> & pending) const;
@@ -99,6 +120,10 @@ private:
     status run_partition(const std::vector<ggml_tensor *> & nodes, const std::vector<bool> & exports, const std::vector<uint32_t> & export_reasons, std::vector<pending_output> & pending);
     bool reserve_cache(size_t additional, const prepared_run * keep = nullptr);
     status run_fp16_head(ggml_tensor * tensor, std::vector<pending_output> & pending);
+    cache_digest profile_identity(const std::vector<uint64_t> & structure, const std::vector<const ggml_tensor *> & constants);
+    prepared_run * restored_profile(const cache_digest & key, std::vector<uint64_t> local_key);
+    int cache_phase_ = 0; // 1 probe, 2 describe, 3 prepare; zero is execution.
+    std::unique_ptr<cache_session> persistent_;
     ggml_backend_t cpu_backend_ = nullptr;
     std::shared_ptr<runtime_owner> runtime_;
     host_executor host_workers_;

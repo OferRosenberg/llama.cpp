@@ -1,5 +1,4 @@
 #include "qairt-graph.h"
-#include "qairt-timing.h"
 #include "qairt-profile.h"
 
 #include <algorithm>
@@ -21,6 +20,7 @@ Qnn_ErrorHandle_t context_owner::close_raw() noexcept {
     auto code = context_.close_raw();
     if (code != QNN_SUCCESS) { return code; }
     if (admitted_) { --runtime_->active_contexts_; admitted_ = false; }
+    binary_.reset();
     return QNN_SUCCESS;
 }
 
@@ -29,11 +29,12 @@ status context_owner::close() {
     return check_qnn(close_raw(), error_stage::cleanup, "contextFree");
 }
 
-result<std::shared_ptr<context_owner>> context_owner::create(std::shared_ptr<runtime_owner> runtime) {
+result<std::shared_ptr<context_owner>> context_owner::create(std::shared_ptr<runtime_owner> runtime, bool enable_export) {
     using context_result = result<std::shared_ptr<context_owner>>;
     if (!runtime || runtime->closed()) { return context_result::failure(host_error(error_stage::context_create, "contextCreate", "No live runtime")); }
     auto owner = std::shared_ptr<context_owner>(new context_owner(), context_owner::dispose);
     owner->runtime_ = runtime;
+    owner->enable_export_ = enable_export;
     auto domain = runtime->domain();
     Qnn_ContextHandle_t context = nullptr;
     auto code = domain->call([&](const auto & api) { return api.contextCreate(runtime->backend(), runtime->device(), runtime->context_configs(), &context); });
@@ -46,7 +47,7 @@ result<std::shared_ptr<context_owner>> context_owner::create(std::shared_ptr<run
 
 result<std::shared_ptr<graph_owner>> graph_owner::create(std::shared_ptr<context_owner> context, std::string name) {
     using graph_result = result<std::shared_ptr<graph_owner>>;
-    if (!context || !context->handle() || name.empty() || name.size() > 128 || name.find('\0') != std::string::npos) {
+    if (!context || !context->handle() || context->imported() || name.empty() || name.size() > 128 || name.find('\0') != std::string::npos) {
         return graph_result::failure(host_error(error_stage::graph_create, "graphCreate", "Invalid context or graph name"));
     }
     auto graph = std::shared_ptr<graph_owner>(new graph_owner());
@@ -58,6 +59,7 @@ result<std::shared_ptr<graph_owner>> graph_owner::create(std::shared_ptr<context
     if (code != QNN_SUCCESS) { graph->graph_ = nullptr; return graph_result::failure(sdk_error(error_stage::graph_create, "graphCreate", code)); }
     graph->context_ = std::move(context);
     ++graph->context_->active_graphs_;
+    if (graph->context_->enable_export_) { ++graph->context_->unfinished_graphs_; }
     return graph_result::success(std::move(graph));
 }
 
@@ -128,7 +130,7 @@ result<tensor_id> graph_owner::register_tensor(tensor_spec spec, buffer_view_con
     if (state_ != graph_state::building) {
         return result<tensor_id>::failure(host_error(error_stage::tensor_registration, "register_tensor", "Graph is not accepting tensors"));
     }
-    if (tensors_.size() >= size_t(1024) * context_->runtime()->config().graph_size_factor) { return result<tensor_id>::failure(host_error(error_stage::tensor_registration, "register_tensor", "Graph tensor limit")); }
+    if (tensors_.size() >= context_->runtime()->config().partition_limits().tensors) { return result<tensor_id>::failure(host_error(error_stage::tensor_registration, "register_tensor", "Graph tensor limit")); }
     auto bytes = tensor_record::checked_bytes(spec);
     if (!bytes.ok()) { return result<tensor_id>::failure(bytes.error()); }
     for (const auto & tensor : tensors_) {
@@ -571,7 +573,7 @@ Qnn_OpConfig_t op_packet::descriptor() noexcept {
 
 status graph_owner::add_node(const op_spec & spec) {
     if (state_ != graph_state::building) { return status::failure(host_error(error_stage::node_addition, "graphAddNode", "Graph is not accepting a node")); }
-    if (produced_ids_.size() >= size_t(1024) * context_->runtime()->config().graph_size_factor) { return status::failure(host_error(error_stage::node_addition, "graphAddNode", "Graph node limit")); }
+    if (spec.outputs.size() > context_->runtime()->config().partition_limits().tensors - produced_ids_.size()) { return status::failure(host_error(error_stage::node_addition, "graphAddNode", "Graph node limit")); }
     for (const auto id : spec.inputs) {
         if (spec.type_name == QNN_OP_GROUP_QUERY_ATTENTION && id.value == null_tensor_id.value) { continue; }
         const auto * tensor = find_tensor(id);
@@ -615,11 +617,11 @@ status graph_owner::finalize() {
         if (!profiled.ok()) { state_ = graph_state::failed; return profiled; }
     } else {
         code = runtime->domain()->call([&](const auto & api) {
-            qnn_timing_scope timing(true);
             return api.graphFinalize(graph_, runtime->profile(), nullptr);
         });
     }
     state_ = code == QNN_SUCCESS ? graph_state::finalized : graph_state::failed;
+    if (code == QNN_SUCCESS && context_->enable_export_) { --context_->unfinished_graphs_; }
     if (tensor_audit_enabled()) {
         profile_record("QAIRT_PROFILE_GRAPHCOUNT {\"graph\":" + profile_quote(name_) + ",\"tensors\":" + std::to_string(tensors_.size()) +
             ",\"inputs\":" + std::to_string(input_ids_.size()) + ",\"outputs\":" + std::to_string(output_ids_.size()) +
@@ -630,7 +632,7 @@ status graph_owner::finalize() {
 
 result<std::unique_ptr<execution_binding>> execution_binding::create(std::shared_ptr<const graph_owner> graph) {
     using binding_result = result<std::unique_ptr<execution_binding>>;
-    if (!graph || graph->state_ != graph_state::finalized || graph->input_ids_.empty() || graph->input_ids_.size() > size_t(256) * graph->context_->runtime()->config().graph_size_factor || graph->output_ids_.empty() || graph->output_ids_.size() > size_t(128) * graph->context_->runtime()->config().graph_size_factor) {
+    if (!graph || graph->state_ != graph_state::finalized || graph->input_ids_.empty() || graph->input_ids_.size() > graph->context_->runtime()->config().partition_limits().inputs || graph->output_ids_.empty() || graph->output_ids_.size() > graph->context_->runtime()->config().partition_limits().outputs) {
         return binding_result::failure(host_error(error_stage::io_binding, "binding.create", "Graph is not finalized with supported I/O"));
     }
     auto binding = std::unique_ptr<execution_binding>(new execution_binding());
@@ -642,11 +644,17 @@ result<std::unique_ptr<execution_binding>> execution_binding::create(std::shared
     binding->input_buffers_.resize(binding->inputs_.size());
     binding->output_buffers_.resize(binding->outputs_.size());
     ++binding->graph_->active_bindings_;
+    if (binding->graph_->context_->enable_export_) { ++binding->graph_->context_->active_bindings_; }
     binding->admitted_ = true;
     return binding_result::success(std::move(binding));
 }
 
-execution_binding::~execution_binding() noexcept { if (admitted_) { --graph_->active_bindings_; } }
+execution_binding::~execution_binding() noexcept {
+    if (admitted_) {
+        --graph_->active_bindings_;
+        if (graph_->context_->enable_export_) { --graph_->context_->active_bindings_; }
+    }
+}
 
 status execution_binding::bind_input(tensor_id id, buffer_view_const buffer) { return bind(id, buffer, false); }
 status execution_binding::bind_output(tensor_id id, buffer_view buffer) { return bind(id, {buffer.data, buffer.bytes}, true); }
@@ -731,7 +739,6 @@ status graph_owner::execute(execution_binding & binding) const {
     }
     auto code = runtime->domain()->call([&](const auto & api) {
         if (capture) { return Qnn_ErrorHandle_t(QNN_SUCCESS); }
-        qnn_timing_scope timing;
         return api.graphExecute(graph_, binding.inputs_.data(), static_cast<uint32_t>(binding.inputs_.size()),
             binding.outputs_.data(), static_cast<uint32_t>(binding.outputs_.size()), runtime->profile(), nullptr);
     });

@@ -5,6 +5,7 @@
 #include "cli-context.h"
 
 #include <signal.h>
+#include <cstring>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -40,6 +41,16 @@ int llama_cli(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_CLI)) {
         return 1;
     }
+
+    // Show setup progress even when the CLI suppresses ordinary library INFO logs.
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        if ((level == GGML_LOG_LEVEL_INFO || level == GGML_LOG_LEVEL_WARN) && std::strncmp(text, "qairt cache:", 12) == 0) {
+            common_log_add(common_log_main(), GGML_LOG_LEVEL_CONT, "\n");
+            common_log_add(common_log_main(), level, "%s", text);
+        } else {
+            common_log_default_callback(level, text, user_data);
+        }
+    }, nullptr);
 
     llama_backend_init();
     llama_numa_init(params.numa);

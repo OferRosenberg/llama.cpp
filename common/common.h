@@ -1024,7 +1024,7 @@ private:
 
 using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
-common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
+common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false, bool defer_qairt_profile_warmup = false);
 
 // Prepare one prefill/decode profile in an empty decoder context; preserve backend caches and clear warmup state.
 bool common_warmup_profile(struct llama_context * ctx, int32_t n_tokens);

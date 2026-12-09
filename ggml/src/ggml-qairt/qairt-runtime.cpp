@@ -8,6 +8,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 
 namespace ggml::qairt {
 
@@ -135,6 +136,52 @@ void runtime_owner::dispose(runtime_owner * owner) noexcept {
     }
 }
 
+status runtime_owner::apply_genie_test_power_config() {
+    // Temporary M2 experiment: use a runtime-owned client, never the global zero client.
+    QnnDevice_Infrastructure_t infrastructure = nullptr;
+    auto code = domain_->call([&](const auto & api) {
+        return api.deviceGetInfrastructure ? api.deviceGetInfrastructure(&infrastructure) : Qnn_ErrorHandle_t(QNN_DEVICE_ERROR_UNSUPPORTED_FEATURE);
+    });
+    if (code != QNN_SUCCESS) { return status::failure(sdk_error(error_stage::device_create, "deviceGetInfrastructure", code)); }
+    if (!infrastructure || infrastructure->infraType != QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF ||
+        !infrastructure->perfInfra.createPowerConfigId || !infrastructure->perfInfra.destroyPowerConfigId || !infrastructure->perfInfra.setPowerConfig) {
+        return status::failure(host_error(error_stage::device_create, "HTP perf infrastructure", "Required power functions unavailable"));
+    }
+    perf_infrastructure_ = infrastructure->perfInfra;
+    code = domain_->call([&](const auto &) {
+        return perf_infrastructure_.createPowerConfigId(platform_.device_id.value_or(0), platform_.core_id.value_or(0), &power_config_id_);
+    });
+    if (code != QNN_SUCCESS) { return status::failure(sdk_error(error_stage::device_create, "createPowerConfigId", code)); }
+    power_config_created_ = true;
+    if (!power_config_id_) { return status::failure(host_error(error_stage::device_create, "createPowerConfigId", "Expected a nonzero power client")); }
+
+    QnnHtpPerfInfrastructure_PowerConfig_t burst = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIG_INIT;
+    burst.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
+    auto & vote = burst.dcvsV3Config;
+    vote.contextId = power_config_id_;
+    vote.setDcvsEnable = 1; vote.dcvsEnable = 0;
+    vote.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
+    vote.setSleepLatency = 1; vote.sleepLatency = 40;
+    vote.setBusParams = 1; vote.setCoreParams = 1;
+    vote.busVoltageCornerMin = vote.busVoltageCornerTarget = vote.busVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+    vote.coreVoltageCornerMin = vote.coreVoltageCornerTarget = vote.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+    QnnHtpPerfInfrastructure_PowerConfig_t latency = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIG_INIT;
+    latency.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
+    latency.rpcControlLatencyConfig = 100;
+    QnnHtpPerfInfrastructure_PowerConfig_t polling = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIG_INIT;
+    polling.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
+    const char * polling_time = std::getenv("GGML_QAIRT_TEST_RPC_POLLING_US");
+    polling.rpcPollingTimeConfig = polling_time ? uint32_t(std::strtoul(polling_time, nullptr, 10)) : 9999;
+    const QnnHtpPerfInfrastructure_PowerConfig_t * configs[] = { &burst, &latency, &polling, nullptr };
+    code = domain_->call([&](const auto &) { return perf_infrastructure_.setPowerConfig(power_config_id_, configs); });
+    if (code != QNN_SUCCESS) { return status::failure(sdk_error(error_stage::device_create, "setPowerConfig", code)); }
+    if (config_->verbose_diagnostics) {
+        GGML_LOG_INFO("qairt: M2 burst/RPC experiment: burst=1 rpc_control_latency_us=100 rpc_polling_us=%u power_id=%u code=0\n",
+            polling.rpcPollingTimeConfig, power_config_id_);
+    }
+    return status::success();
+}
+
 Qnn_ErrorHandle_t runtime_owner::close_raw() noexcept {
     if (closed_) { return QNN_SUCCESS; }
     if (active_contexts_) { return QNN_COMMON_ERROR_RESOURCE_UNAVAILABLE; }
@@ -151,6 +198,13 @@ Qnn_ErrorHandle_t runtime_owner::close_raw() noexcept {
     }
     auto code = profile_.close_raw();
     if (code != QNN_SUCCESS) { return code; }
+    if (power_config_created_) {
+        if (power_free_error_ != QNN_SUCCESS) { return power_free_error_; }
+        try { power_free_error_ = domain_->call([&](const auto &) { return perf_infrastructure_.destroyPowerConfigId(power_config_id_); }); }
+        catch (...) { power_free_error_ = QNN_COMMON_ERROR_GENERAL; }
+        if (power_free_error_ != QNN_SUCCESS) { ++domain_->statistics().release_failures; return power_free_error_; }
+        power_config_created_ = false;
+    }
     code = device_.close_raw();
     if (code != QNN_SUCCESS) { return code; }
     code = backend_.close_raw();
@@ -239,6 +293,11 @@ result<std::shared_ptr<runtime_owner>> runtime_factory::create(
     code = domain->call([&](const auto & api) { return api.deviceCreate(log, owner->target_configs_->device(), &device); });
     if (code != QNN_SUCCESS) { return runtime_result::failure(sdk_error(error_stage::device_create, "deviceCreate", code)); }
     owner->device_.adopt_into_empty(device, domain);
+    const char * burst = std::getenv("GGML_QAIRT_TEST_BURST");
+    if (!burst || std::strcmp(burst, "0") != 0) {
+        checked = owner->apply_genie_test_power_config();
+        if (!checked.ok()) { return runtime_result::failure(checked.error()); }
+    }
     if (owner->config_->enable_profile) {
         Qnn_ProfileHandle_t profile = nullptr;
         code = domain->call([&](const auto & api) { return api.profileCreate(backend, QNN_PROFILE_LEVEL_BASIC, &profile); });

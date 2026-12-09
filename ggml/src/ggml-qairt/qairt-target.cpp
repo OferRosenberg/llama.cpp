@@ -35,15 +35,18 @@ result<target_kind> config_parser::parse_target(std::string_view value) {
 }
 
 status config_parser::validate(const runtime_config & config) {
+    if (config.persistent_cache != cache_mode::off &&
+        (config.cache_directory.empty() || !config.cache_directory.is_absolute() || !config.cache_disk_budget)) {
+        return status::failure(host_error(error_stage::configuration,"GGML_QAIRT_CACHE_DIR","Caching requires an absolute directory and positive disk budget"));
+    }
     if (config.library_directory.empty() || !config.library_directory.is_absolute()) {
         return status::failure(host_error(error_stage::configuration, "library_directory", "An absolute GGML_QAIRT_LIBRARY_DIR is required", config.target));
     }
     if (config.target != target_kind::htp && config.target != target_kind::gpu && config.target != target_kind::cpu) {
         return status::failure(host_error(error_stage::configuration, "target", "Invalid target", config.target));
     }
-    if (config.graph_size_factor != 1 && config.graph_size_factor != 2 && config.graph_size_factor != 4 &&
-        config.graph_size_factor != 8 && config.graph_size_factor != 16) {
-        return status::failure(host_error(error_stage::configuration, "GGML_QAIRT_GRAPH_SIZE_FACTOR", "Expected 1, 2, 4, 8 or 16", config.target));
+    if (!config.single_graph && !config.graph_size_factor) {
+        return status::failure(host_error(error_stage::configuration, "GGML_QAIRT_GRAPH_SIZE_FACTOR", "Expected 1..4294967295", config.target));
     }
     if (config.lm_head_fp16 && config.target != target_kind::htp) {
         return status::failure(host_error(error_stage::configuration,"GGML_QAIRT_LM_HEAD_FP16","FP16 LM head requires HTP",config.target));
@@ -68,13 +71,13 @@ result<runtime_config> config_parser::from_environment() {
     const wchar_t * directory = _wgetenv(L"GGML_QAIRT_LIBRARY_DIR");
     if (directory) { config.library_directory = directory; }
     for (const auto & option : { std::make_pair("GGML_QAIRT_PROFILE", &config.enable_profile),
-                                std::make_pair("GGML_QAIRT_TIMING", &config.enable_timing),
                                 std::make_pair("GGML_QAIRT_LM_HEAD_FP16", &config.lm_head_fp16),
                                 std::make_pair("GGML_QAIRT_DIAGNOSTICS", &config.verbose_diagnostics),
                                 std::make_pair("GGML_QAIRT_VALIDATE", &config.validate_numerics),
                                 std::make_pair("GGML_QAIRT_W4FP16", &config.enable_w4fp16),
                                 std::make_pair("GGML_QAIRT_RESIDUAL_SUM", &config.residual_sum),
-                                std::make_pair("GGML_QAIRT_SHARED_CONTEXT", &config.shared_context) }) {
+                                std::make_pair("GGML_QAIRT_SHARED_CONTEXT", &config.shared_context),
+                                std::make_pair("GGML_QAIRT_SINGLE_GRAPH", &config.single_graph) }) {
         const char * value = std::getenv(option.first);
         if (!value) { continue; }
         if (std::string_view(value) != "0" && std::string_view(value) != "1") {
@@ -82,11 +85,35 @@ result<runtime_config> config_parser::from_environment() {
         }
         *option.second = std::string_view(value) == "1";
     }
-    if (const char * value = std::getenv("GGML_QAIRT_GRAPH_SIZE_FACTOR")) {
-        const std::string_view text(value);
-        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), config.graph_size_factor);
-        if (parsed.ec != std::errc() || parsed.ptr != text.data() + text.size()) {
-            return result<runtime_config>::failure(host_error(error_stage::configuration, "GGML_QAIRT_GRAPH_SIZE_FACTOR", "Expected 1, 2, 4, 8 or 16"));
+    if (!config.single_graph) {
+        if (const char * value = std::getenv("GGML_QAIRT_GRAPH_SIZE_FACTOR")) {
+            const std::string_view text(value);
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), config.graph_size_factor);
+            if (parsed.ec != std::errc() || parsed.ptr != text.data() + text.size() || !config.graph_size_factor) {
+                return result<runtime_config>::failure(host_error(error_stage::configuration, "GGML_QAIRT_GRAPH_SIZE_FACTOR", "Expected 1..4294967295"));
+            }
+        }
+    }
+    if (const char * value = std::getenv("GGML_QAIRT_CACHE_MODE")) {
+        const std::string_view mode(value);
+        if (mode == "off") { config.persistent_cache = cache_mode::off; }
+        else if (mode == "readonly") { config.persistent_cache = cache_mode::readonly; }
+        else if (mode == "readwrite") { config.persistent_cache = cache_mode::readwrite; }
+        else { return result<runtime_config>::failure(host_error(error_stage::configuration,"GGML_QAIRT_CACHE_MODE","Expected off, readonly or readwrite")); }
+    }
+    if (config.persistent_cache != cache_mode::off) {
+        if (const wchar_t * value = _wgetenv(L"GGML_QAIRT_CACHE_DIR")) {
+            config.cache_directory = value;
+        } else if (const wchar_t * appdata = _wgetenv(L"LOCALAPPDATA")) {
+            config.cache_directory = std::filesystem::path(appdata) / "ggml-qairt" / "model-cache";
+        }
+        if (const char * value = std::getenv("GGML_QAIRT_CACHE_DISK_BUDGET_MB")) {
+            uint64_t mb = 0; const std::string_view text(value);
+            const auto parsed = std::from_chars(text.data(),text.data()+text.size(),mb);
+            if (parsed.ec != std::errc() || parsed.ptr != text.data()+text.size() || !mb || mb>65536) {
+                return result<runtime_config>::failure(host_error(error_stage::configuration,"GGML_QAIRT_CACHE_DISK_BUDGET_MB","Expected 1..65536 MiB"));
+            }
+            config.cache_disk_budget = mb * 1024 * 1024;
         }
     }
     auto checked = validate(config);

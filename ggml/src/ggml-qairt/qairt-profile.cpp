@@ -1,5 +1,4 @@
 #include "qairt-profile.h"
-#include "qairt-timing.h"
 
 #include <atomic>
 #include <cstdio>
@@ -203,7 +202,7 @@ status finalize_profiled(const std::shared_ptr<runtime_owner> & runtime, Qnn_Gra
     auto configured = enable_optrace(runtime, handle);
     if (!configured.ok()) { return configured; }
     const uint64_t sequence = ++optrace_sequence, start = profile_timestamp();
-    code = runtime->domain()->call([&](const auto & api) { qnn_timing_scope timing(true); return api.graphFinalize(graph, handle, nullptr); });
+    code = runtime->domain()->call([&](const auto & api) { return api.graphFinalize(graph, handle, nullptr); });
     const uint64_t stop = profile_timestamp();
     if (code != QNN_SUCCESS) { return check_qnn(code, error_stage::graph_finalize, "graphFinalize.optrace"); }
     auto serialized = serialize_optrace(runtime, handle, name, "finalize", sequence, start, stop);
@@ -317,7 +316,6 @@ status execute_profiled(const std::shared_ptr<runtime_owner> & runtime, Qnn_Grap
     profile_record("QAIRT_PROFILE_BEGIN {\"graph\":" + profile_quote(name) + ",\"execution\":" + std::to_string(execution) + "}");
     const uint64_t optrace_start = optrace_profile_graph(name) ? profile_timestamp() : 0;
     code = domain->call([&](const auto & api) {
-        qnn_timing_scope timing;
         return api.graphExecute(graph, inputs, input_count, outputs, output_count, profile.get(), nullptr);
     });
     if (code != QNN_SUCCESS) { return check_qnn(code, error_stage::graph_execute, "graphExecute.profiled"); }

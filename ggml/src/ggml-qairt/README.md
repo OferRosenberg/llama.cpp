@@ -2,7 +2,48 @@
 
 The registered backend supports native llama.cpp library, CLI and server execution for the Qwen3-0.6B checkpoint on Windows ARM64 with QAIRT 2.52.0.261104. HTP is enabled; CPU/GPU QNN target adapters remain disabled. CPU execution remains available through the ordinary GGML scheduler and singleton fallback.
 
-QNN graphs are prepared/finalized at first use of each structural/shape/weight-generation cache key, then reused. Representative llama.cpp warmup can prepare common prefill/decode shapes. This branch uses runtime preparation, not context binaries. STATIC weight identity and generation remain part of cache keys; compatible graphs do not share weights across model blocks.
+Persistent caching is enabled by default in readwrite mode. Setting `GGML_QAIRT_CACHE_MODE=off` prepares the same fixed profiles during initialization and reuses them locally, without hashing source weight contents or exporting/importing context binaries. Stage 1 caching exports one complete selected context after preparation and restores it in a later process. Preparation and loading precede inference timing. HTP weight sharing remains disabled.
+
+## M3 Stage 1 persistent model cache
+
+Supported configuration: one shared HTP context, `GGML_QAIRT_SINGLE_GRAPH=1`, `GGML_QAIRT_RESIDUAL_SUM=1`, and a single causal text sequence. The fixed profile has prefill capacity 64, decode capacity 1 and KV attention extent 512. Use `-c 512` and `-ub >= 64`; longer prompts split into chunks of at most 64 real tokens. The qualified model is `C:\Models\Qwen3-0.6B-Q4_0.gguf`. The FP16 LM head is enabled by default and included in the context.
+
+`llama_init_from_model` prepares or restores the complete fixed family before returning, including when CLI warmup is disabled. `llama_prepare_qairt(ctx, n_tokens, n_outputs, n_decode)` checks readiness without running inference or changing KV contents. All supported prompt lengths resolve the same family. Disk-cache hits restore graphs before execution; cache-off prepares them without disk activity. Application startup latency includes this setup, while prompt/decode timing excludes it. Metadata-only `no_alloc` models used by automatic memory fitting skip QAIRT preparation and disk-cache work; their weight tensors have no backing storage. The real allocated model still prepares/restores its family during initialization.
+
+Computational batches with 2..64 real tokens pad to 64. A one-token batch uses the decode graph. Memory allocation and sequence bookkeeping retain only real tokens. Padded ScatterNd updates use 64 private scratch rows outside the 512 logical KV cells. Physical K/V tensors contain 576 rows; attention sees only 512. Masks exclude empty cells, and padding repeats the last real position. Scratch rows never become sequence entries or enter saved state. KV shifts rotate logical rows on CPU and preserve the three-graph family.
+
+Generation currently supports one requested output row per logical batch. Intermediate chunks select one real row internally and discard it when the application requested none. Multiple requested logits rows, embeddings, recurrent/SWA models, multiple sequences and partial layer offload are outside this fixed-profile qualification. CPU-only contexts keep ordinary batching and KV behavior. `llama_qairt_prefill_capacity(ctx)` returns 64 for an active fixed profile and zero otherwise.
+
+For the qualified 21-frame workload, one context contains a 28-block 64-token prefill graph, a 28-block one-token decode graph, and one reusable FP16 LM-head graph. Each inference call executes the relevant decoder graph followed by the head graph. These are three stored profiles and two executions per call.
+
+Source hashes identify actual immutable weight bytes, memoized by upload generation. Structural identity includes operation parameters, tensor types/layouts, quantization, profiles and the QNN provider/build/platform contract. This distinguishes different models and tuned checkpoints. Stage 1 STATIC binaries cannot run revised weights. W4 repacking and FP16 head conversion are deferred on cache-enabled uploads and skipped for restored STATIC weights; original GGUF source buffers remain available.
+
+Storage uses SHA-256-verified manifest schema 2, bounded little-endian host recipes, immutable generations, a writer lock and atomic publication of the family index. Binary bytes remain alive through graph execution and context cleanup. Imported graphs cannot be extended. A new selected family is prepared before execution using context replacement; changed weights with live KV require clearing memory first. Missing/corrupt/incompatible entries are cold misses. QNN import/transport failures propagate instead of replaying partially executed graphs.
+
+`readonly` reads existing artifacts and prepares misses without writing. `readwrite` additionally publishes complete cold families. An optional publication failure records an error and leaves the prepared context usable; ordinary decode does not retry the write. A separate explicit flush API remains deferred. Disk eviction removes whole generations and does not free graphs from a live QNN context.
+
+Setup statistics separate context/graph creation and finalization, binary export, binary save/publication, and the exact `contextCreateFromBinary` API span. File verification, System inspection, retrieval and host restoration are outside the API import timer. Persistent counters and optional diagnostics report hits/misses/writes/errors, hashed source bytes, imports and graph retrievals. The prepared replay checks that inference adds no compilation, hashing, export or import work.
+
+The CLI displays concise `qairt cache:` setup messages at its default verbosity, without enabling diagnostics or QNN profiling. They report persistent hit/miss, newly created/finalized graph times, context preparation, binary export/save, and binary loading. Load output separates the complete disk verification/host restoration path from the exact `QnnContext_createFromBinary` API time. Reused graph executions do not print messages per token. The standard `--log-disable` option suppresses these messages as well. Other applications receive these messages through their ordinary INFO log callback.
+
+Example, with SDK environment configured:
+
+```powershell
+. C:\Users\oferr\qairt-env.ps1
+& C:\Github\qairt-native-arm64\bin\Release\llama-cli.exe -m C:\Models\Qwen3-0.6B-Q4_0.gguf --device QAIRT0 -ngl all --single-turn --no-warmup --flash-attn off -ctk f16 -ctv f16 -t 8 -tb 8 -b 128 -ub 128 -c 512 -n 20 --temp 0 --no-repack --reasoning-budget 0 -p 'Why is the sky blue? Answer in one short sentence.'
+```
+
+Run the same command in a new process with `GGML_QAIRT_CACHE_MODE=readonly` to test restoration. Changing prompt length within the 512-cell context reuses this same family. The initial implementation exposes only prefill 64 and KV 512, without new environment options. No diagnostics or profiling are required. Cache setup improves preparation latency; it does not remove QNN execution work.
+
+Host and separate-process HTP fixtures: `qairt-cache-store-host`, `qairt-cache-host`, `qairt-cache-produce` and `qairt-cache-consume`. The full-model `test-qairt-graph-size` harness prepares before timing, records/compares 21 frames and checks cache counters. Fixed-profile tests are `test-qairt-profile` and `test-qairt-profile-model MODEL`. They cover computational padding, chunk and KV boundaries through 512 tokens, causal padding equivalence, state restoration and KV shifting. Detailed results are in `QAIRT_fixed_prefill_KV_profiles.md` in the project report directory.
+
+## Decoder graph policy
+
+`GGML_QAIRT_SINGLE_GRAPH=1` follows the connected decoder topology supplied by the GGML scheduler. It uses no model name, layer count, factor multiplier, or model-size node/tensor/staging cutoff. Existing operation admission, tensor-size checks, QNN integer limits and allocation failures still apply. A supported decoder sequence becomes one graph for prefill and one for decode. The LM head remains separate; scheduler CPU boundaries and host-produced RoPE frequency inputs remain necessary boundaries. Selecting single mode cannot make unsupported operations run on HTP.
+
+Set `GGML_QAIRT_SINGLE_GRAPH=0` to use bounded partitions. `GGML_QAIRT_GRAPH_SIZE_FACTOR` then scales the existing node, tensor, I/O and staging limits. Any positive uint32 value is accepted, and multiplication saturates at host/QNN limits. The factor controls resource budgets, not an exact number of decoder blocks. It defaults to 16. In single mode it is ignored entirely, including malformed values.
+
+Persistent caching currently requires single mode. Partitioned mode retains runtime preparation and in-process graph reuse. Preparation, tensor registration, execution bindings and cache restoration use the same limits. Cache identity encodes the effective graph policy and ignores inactive factor settings. The identity revision intentionally cold-misses binaries generated with the previous factor-only policy. Cache recipe inventories are bounded by graph contracts and remaining serialized bytes, rather than fixed model-size counts.
 
 ## Standard CPU behavior
 
@@ -12,7 +53,7 @@ F32 export storage is reused across synchronous calls. Contiguous retained FP16 
 
 ## Environment options
 
-Set options before backend discovery/model loading. Configuration is captured once per process. Boolean runtime options accept only 0 or 1.
+Set options before backend discovery/model loading. Configuration is captured once per process. Boolean runtime options accept only 0 or 1. Cache-directory resolution occurs only when caching is enabled. Set `GGML_QAIRT_CACHE_DIR` explicitly if `LOCALAPPDATA` is unavailable.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -20,13 +61,16 @@ Set options before backend discovery/model loading. Configuration is captured on
 | GGML_QAIRT_LIBRARY_DIR | Unset; required | Absolute SDK DLL directory |
 | GGML_QAIRT_W4FP16 | 1 | Repack eligible Q4_0/Q4_1 projection weights once; FP16 activations/outputs |
 | GGML_QAIRT_SHARED_CONTEXT | 1 | Share QNN context across cached graphs; 0 isolates contexts |
-| GGML_QAIRT_GRAPH_SIZE_FACTOR | 1 | Partition limits scaled by 1, 2, 4, 8 or 16 |
-| GGML_QAIRT_LM_HEAD_FP16 | 0 | Optional FP16 STATIC LM-head sidecar and HTP projection |
-| GGML_QAIRT_RESIDUAL_SUM | 0 | Optional residual Add decomposition; changes compiled topology |
+| GGML_QAIRT_CACHE_MODE | readwrite | Persistent context cache: off, readonly or readwrite |
+| GGML_QAIRT_CACHE_DIR | `%LOCALAPPDATA%\ggml-qairt\model-cache` | Absolute directory containing cache families |
+| GGML_QAIRT_CACHE_DISK_BUDGET_MB | 8192 | Whole-generation disk budget, 1..65536 MiB |
+| GGML_QAIRT_SINGLE_GRAPH | 1 | Merge each supported decoder sequence into one graph, independent of block count; LM head stays separate |
+| GGML_QAIRT_GRAPH_SIZE_FACTOR | 16 | Positive integer scaling partition limits; parsed and applied only when SINGLE_GRAPH=0 |
+| GGML_QAIRT_LM_HEAD_FP16 | 1 | Optional FP16 STATIC LM-head sidecar and HTP projection |
+| GGML_QAIRT_RESIDUAL_SUM | 1 | Optional residual Add decomposition; changes compiled topology |
 | GGML_QAIRT_VALIDATE | 0 | Additional finite-value and numerical checks |
 | GGML_QAIRT_DIAGNOSTICS | 0 | Initialization/partition metadata and QNN DEBUG logging |
 | GGML_QAIRT_PROFILE | 0 | Basic QNN profile handle/event count |
-| GGML_QAIRT_TIMING | 0 | Timestamp trace and derived CPU/QNN phase totals |
 | GGML_QAIRT_PROFILE_DETAILED | 0 | Detailed QNN execution events and graph/node metadata |
 | GGML_QAIRT_PROFILE_OPTRACE | 0 | Optrace capture; also enables detailed profiling |
 | GGML_QAIRT_OPTRACE_GRAPHS | Unset; all | Comma-separated exact graph names for Optrace |
@@ -34,7 +78,7 @@ Set options before backend discovery/model loading. Configuration is captured on
 | GGML_QAIRT_PROFILE_CAPTURE_TRIGGER | Unset; capture enabled | Capture detailed execution only while this file exists |
 | GGML_QAIRT_TENSOR_AUDIT | 0 | Tensor roles/origins and host-read/export metadata |
 
-Detailed-profile, Optrace and tensor-audit switches enable only when their value is exactly 1. Graph metadata/tensor audit can run at preparation independently of the execution trigger. Without tracing/profiling/audit/diagnostics, no diagnostic dumps, comparison reports or execution timestamps are emitted. QNN logs WARN by default; real errors and cleanup failures remain visible.
+Detailed-profile, Optrace and tensor-audit switches enable only when their value is exactly 1. Graph metadata/tensor audit can run at preparation independently of the execution trigger. Inference timestamp tracing is removed. Without profiling/audit/diagnostics, no diagnostic dumps, comparison reports or profiling timestamps are emitted. QNN logs WARN by default; real errors and cleanup failures remain visible.
 
 Removed experiment options: GGML_QAIRT_HOST_THREADS, GGML_QAIRT_HOST_PARALLEL_PACKING, GGML_QAIRT_APP_WRITE_WEIGHTS and GGML_QAIRT_SHARE_WEIGHT_GRAPHS. They are no longer parsed. GGML_QAIRT_MEMORY_PROBE has no source consumer in this branch.
 

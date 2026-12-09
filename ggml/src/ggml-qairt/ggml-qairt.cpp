@@ -2,7 +2,6 @@
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #include "qairt-backend.h"
-#include "qairt-timing.h"
 
 #include <atomic>
 #include <cstring>
@@ -57,6 +56,10 @@ bool checked_access(ggml_backend_buffer_t buffer, const ggml_tensor * t, size_t 
 void weight_written(ggml_backend_buffer_t b, ggml_tensor * t, size_t offset, size_t size) {
     auto * c = static_cast<buffer_context *>(b->context);
     if (!size) { return; }
+    if (c->defer_sidecars) {
+        std::lock_guard<std::mutex> lock(c->weights_mutex);
+        c->weights.clear();c->fp16_heads.clear();return;
+    }
     if (c->lm_head_fp16) {
         std::lock_guard<std::mutex> lock(c->weights_mutex);
         const size_t begin = reinterpret_cast<uintptr_t>(t->data) - reinterpret_cast<uintptr_t>(c->storage);
@@ -214,6 +217,7 @@ void configure_buffer(buffer_context & buffer, ggml_backend_buffer_type_t buft) 
         buffer.w4fp16 = state->config->enable_w4fp16;
         buffer.lm_head_fp16 = state->config->lm_head_fp16;
         buffer.diagnostics = state->config->verbose_diagnostics;
+        buffer.defer_sidecars = state->config->cache_supported();
     }
 }
 const char * device_name(ggml_backend_dev_t) { return "QAIRT0"; }
@@ -300,19 +304,38 @@ bool get_stats(ggml_backend_t backend, ggml_backend_qairt_stats * stats) {
     *stats = static_cast<backend_context *>(backend->context)->stats();
     return true;
 }
+bool cache_control(ggml_backend_t backend, int action) {
+    if(!backend || backend->iface.graph_compute!=backend_compute){return false;}
+    return static_cast<backend_context *>(backend->context)->cache_control(action);
+}
+bool get_profile(ggml_backend_t backend, ggml_backend_qairt_profile * profile) {
+    if (!backend || !profile || backend->iface.graph_compute != backend_compute) { return false; }
+    *profile = {64, 512};
+    return true;
+}
 void * registry_proc(ggml_backend_reg_t reg, const char * name) {
     if (!name) { return nullptr; }
     if (std::strcmp(name, "ggml_backend_qairt_get_stats") == 0) { return reinterpret_cast<void *>(get_stats); }
     const auto * state = static_cast<registry_context *>(reg->context);
-    if (state->config && state->config->enable_timing) {
-        if (std::strcmp(name, "ggml_backend_inference_timing_begin") == 0) { return reinterpret_cast<void *>(inference_timing_begin); }
-        if (std::strcmp(name, "ggml_backend_inference_timing_end") == 0) { return reinterpret_cast<void *>(inference_timing_end); }
+    if (state->config && state->config->fixed_profile_supported()) {
+        if (std::strcmp(name,"ggml_backend_qairt_cache_control")==0) { return reinterpret_cast<void *>(cache_control); }
+        if (std::strcmp(name,"ggml_backend_qairt_get_profile")==0) { return reinterpret_cast<void *>(get_profile); }
     }
     return nullptr;
 }
 }
 
 namespace ggml::qairt {
+void prepare_weight_sidecar(const ggml_tensor * tensor) {
+    auto buffer=tensor_buffer(tensor);
+    if(!qairt_buffer(buffer)){return;}
+    auto * allocation=static_cast<buffer_context *>(buffer->context);
+    if(!allocation->defer_sidecars){return;}
+    // Preparation is synchronous and idle; upload-generation guards exclude concurrent writes.
+    allocation->defer_sidecars=false;
+    weight_written(buffer,const_cast<ggml_tensor *>(tensor),0,ggml_nbytes(tensor));
+    allocation->defer_sidecars=true;
+}
 void buffer_context::touch() noexcept { generation = next_generation.fetch_add(1); }
 bool qairt_buffer(ggml_backend_buffer_t b) noexcept { return b && b->buft->iface.get_name == buffer_type_name; }
 bool readable_tensor(const ggml_tensor * t) noexcept {

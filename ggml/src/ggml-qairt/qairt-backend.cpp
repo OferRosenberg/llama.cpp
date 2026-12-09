@@ -2,6 +2,7 @@
 #include "qairt-host.h"
 #include "ggml-cpu.h"
 #include "qairt-backend.h"
+#include "qairt-partition-policy.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 
@@ -18,22 +19,6 @@ constexpr size_t staging_limit = 256 * 1024 * 1024;
 constexpr size_t cache_limit = 512;
 constexpr uint64_t static_cache_limit = uint64_t(4) * 1024 * 1024 * 1024;
 
-size_t partition_tensor_cost(const ggml_tensor * t, size_t partition_tensor_limit) {
-    if (metadata_op(t->op)) { return 0; }
-    // Each decomposed head needs two slices with range tensors and a matmul output.
-    if (t->op == GGML_OP_MUL_MAT) {
-        const auto * input = t->src[1];
-        const size_t heads = size_t(input->ne[2]);
-        const size_t batches = size_t(input->ne[3]);
-        if (heads > (partition_tensor_limit - 16) / 5 / batches) { return partition_tensor_limit + 1; }
-        return 16 + 5 * heads * batches;
-    }
-    if (t->op == GGML_OP_FLASH_ATTN_EXT) { return 32 + 10 * size_t(t->src[0]->ne[2]); }
-    // Include external inputs, view transformations and operation parameter tensors.
-    if (t->op == GGML_OP_ROPE || t->op == GGML_OP_RMS_NORM || t->op == GGML_OP_NORM ||
-        t->op == GGML_OP_SET_ROWS || t->op == GGML_OP_GET_ROWS) { return 16; }
-    return 8;
-}
 qairt_error conversion_error(const char * text, const ggml_tensor * tensor = nullptr) {
     auto error = host_error(error_stage::numerical_check, "float preparation", text);
     if (tensor) { error.message += std::string(" (tensor ") + ggml_get_name(tensor) + ")"; }
@@ -297,6 +282,7 @@ bool backend_context::reserve_cache(size_t additional, const prepared_run * keep
 enum ggml_status backend_context::compute(ggml_cgraph * graph) {
     host_execution_scope host_scope(host_workers_);
     auto fail = [&](const qairt_error & e) {
+        if (cache_phase_ == 1) { return GGML_STATUS_FAILED; }
         GGML_LOG_ERROR("qairt: %s: %s (QNN error %llu)\n", e.operation.c_str(), e.message.c_str(), (unsigned long long)e.qnn_error.value_or(0));
         invalidate();
         return GGML_STATUS_FAILED;
@@ -304,13 +290,6 @@ enum ggml_status backend_context::compute(ggml_cgraph * graph) {
     if (!graph) { return fail(conversion_error("Null compute graph")); }
     const int count = ggml_graph_n_nodes(graph);
     auto ** nodes = ggml_graph_nodes(graph);
-    auto workspace = [](const ggml_tensor * t) {
-        size_t bytes = dense_bytes(t) * 3;
-        for (const auto * source : {t->src[0], t->src[1], (t->op == GGML_OP_ROPE || t->op == GGML_OP_FLASH_ATTN_EXT || t->op == GGML_OP_SET_ROWS) ? t->src[2] : nullptr, t->op == GGML_OP_FLASH_ATTN_EXT ? t->src[3] : nullptr}) {
-            if (source) { bytes += dense_bytes(source) * 4; }
-        }
-        return bytes;
-    };
     for (int i = 0; i < count; ++i) {
         const auto * t = nodes[i];
         if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE) || metadata_op(t->op)) { continue; }
@@ -329,13 +308,10 @@ enum ggml_status backend_context::compute(ggml_cgraph * graph) {
             if (!readable_tensor(source)) { return fail(conversion_error("Unsupported source allocation", source)); }
             if (dense_bytes(source) > staging_limit / 4) { return fail(conversion_error("Source exceeds staging budget", source)); }
         }
-        const size_t bytes = workspace(t);
+        const size_t bytes = partition_planner::workspace(t);
         if (bytes > staging_limit || dense_bytes(t) > staging_limit - bytes) { return fail(conversion_error("Operation exceeds staging budget", t)); }
     }
-    const size_t factor = runtime_->config().graph_size_factor;
-    const size_t partition_node_limit = 128 * factor;
-    const size_t partition_tensor_limit = 1024 * factor;
-    const size_t partition_staging_limit = staging_limit * factor;
+    partition_planner planner(runtime_->config());
     const auto observable = observable_outputs(graph);
     std::vector<pending_output> pending;
     pending.reserve(128);
@@ -346,40 +322,16 @@ enum ggml_status backend_context::compute(ggml_cgraph * graph) {
             if (!executed.ok()) { return fail(executed.error()); }
             ++i; continue;
         }
-        const int partition_begin = i;
-        size_t operations = 0;
-        std::vector<ggml_tensor *> partition;
-        size_t budget = 0, peak_workspace = 0, tensor_budget = 0;
-        while (i < count && partition.size() < partition_node_limit) {
-            auto * candidate = nodes[i];
-            if (runtime_->config().lm_head_fp16 && fp16_head_supported(candidate)) { break; }
-            if (!(candidate->flags & GGML_TENSOR_FLAG_COMPUTE)) { ++i; continue; }
-            bool host_dependency = false;
-            if (candidate->op == GGML_OP_ROPE && candidate->src[2]) {
-                const auto * factor = candidate->src[2];
-                for (size_t depth = 0; factor && depth < 32; ++depth) {
-                    for (const auto * previous : partition) { host_dependency |= previous == factor; }
-                    factor = factor->view_src;
-                }
-            }
-            if (host_dependency) { break; }
-            if (!metadata_op(candidate->op)) {
-                const size_t tensors = partition_tensor_cost(candidate, partition_tensor_limit);
-                if (tensors > partition_tensor_limit - tensor_budget) { break; }
-                const size_t next_workspace = std::max(peak_workspace, workspace(candidate));
-                const size_t bytes = dense_bytes(candidate);
-                if (next_workspace > partition_staging_limit || bytes > partition_staging_limit - next_workspace || budget > partition_staging_limit - next_workspace - bytes) { break; }
-                peak_workspace = next_workspace;
-                budget += bytes;
-                tensor_budget += tensors;
-                ++operations;
-            }
-            partition.push_back(candidate);
-            ++i;
-        }
-        if (partition.empty()) { return fail(conversion_error("Cannot form a bounded partition")); }
+        auto planned = planner.next(graph, i);
+        if (!planned.ok()) { return fail(planned.error()); }
+        auto plan = std::move(planned).value();
+        const int partition_begin = plan.begin;
+        i = plan.end;
+        const size_t operations = plan.operations;
+        const auto & partition = plan.nodes;
         // A singleton cannot amortize QNN staging and graph dispatch.
         if (operations == 1) {
+            if (cache_phase_) { continue; }
             commit_outputs(pending, stats_, output_staging_);
             pending.clear();
             if (!cpu_backend_) { cpu_backend_ = ggml_backend_cpu_init(); }
@@ -416,6 +368,7 @@ enum ggml_status backend_context::compute(ggml_cgraph * graph) {
         const auto executed = run_partition(partition, exports, export_reasons, pending);
         if (!executed.ok()) { return fail(executed.error()); }
     }
+    if (cache_phase_) { return GGML_STATUS_SUCCESS; }
     // Materialize public/CPU exits and side effects; partition-only exits stay FP16.
     std::vector<pending_output> external;
     for (auto & output : pending) {

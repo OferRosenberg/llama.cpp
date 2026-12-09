@@ -3,23 +3,55 @@
 #include "qairt-status.h"
 
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string_view>
 
 namespace ggml::qairt {
 
+enum class cache_mode { off, readonly, readwrite };
+
+struct graph_partition_limits {
+    size_t nodes;
+    size_t tensors;
+    size_t inputs;
+    size_t outputs;
+    size_t staging_bytes;
+};
+
 struct runtime_config {
     target_kind target = target_kind::htp;
     std::filesystem::path library_directory;
     bool enable_w4fp16 = true;
-    bool residual_sum = false;
+    bool residual_sum = true;
     bool shared_context = true;
     bool validate_numerics = false;
     bool enable_profile = false;
-    bool enable_timing = false;
-    bool lm_head_fp16 = false;
+    bool lm_head_fp16 = true;
     bool verbose_diagnostics = false;
-    uint32_t graph_size_factor = 1;
+    bool single_graph = true;
+    uint32_t graph_size_factor = 16;
+    cache_mode persistent_cache = cache_mode::readwrite;
+    std::filesystem::path cache_directory;
+    uint64_t cache_disk_budget = uint64_t(8192) * 1024 * 1024;
+    graph_partition_limits partition_limits() const noexcept {
+        // Single mode has no partition heuristics; QNN counts and host address space still bound it.
+        constexpr size_t count_limit = UINT32_MAX - 1;
+        constexpr size_t byte_limit = std::numeric_limits<size_t>::max();
+        if (single_graph) { return {count_limit, count_limit, count_limit, count_limit, byte_limit}; }
+        const auto scale = [this](size_t base, size_t limit) {
+            return graph_size_factor > limit / base ? limit : base * graph_size_factor;
+        };
+        return {scale(128, count_limit), scale(1024, count_limit), scale(256, count_limit),
+                scale(128, count_limit), scale(size_t(256) * 1024 * 1024, byte_limit)};
+    }
+    bool fixed_profile_supported() const noexcept {
+        return target == target_kind::htp && shared_context &&
+            single_graph && residual_sum && enable_w4fp16 && lm_head_fp16;
+    }
+    bool cache_supported() const noexcept {
+        return persistent_cache != cache_mode::off && fixed_profile_supported();
+    }
 };
 
 struct target_descriptor {

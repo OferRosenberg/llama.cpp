@@ -5,6 +5,7 @@
 #include <atomic>
 #include <mutex>
 #include <type_traits>
+#include <HTP/QnnHtpDevice.h>
 
 namespace ggml::qairt {
 
@@ -191,6 +192,7 @@ private:
     friend class context_owner;
     runtime_owner() = default;
     Qnn_ErrorHandle_t close_raw() noexcept;
+    status apply_genie_test_power_config();
     static void dispose(runtime_owner * owner) noexcept;
     std::shared_ptr<const runtime_config> config_;
     std::unique_ptr<target_policy> policy_;
@@ -201,6 +203,10 @@ private:
     bool closed_ = false;
     const QnnDevice_PlatformInfo_t * platform_info_ = nullptr;
     Qnn_ErrorHandle_t platform_free_error_ = QNN_SUCCESS;
+    QnnHtpDevice_PerfInfrastructure_t perf_infrastructure_ = QNN_HTP_DEVICE_PERF_INFRASTRUCTURE_INIT;
+    uint32_t power_config_id_ = 0;
+    bool power_config_created_ = false;
+    Qnn_ErrorHandle_t power_free_error_ = QNN_SUCCESS;
     unique_qnn_handle<log_tag> log_;
     unique_qnn_handle<backend_tag> backend_;
     unique_qnn_handle<device_tag> device_;

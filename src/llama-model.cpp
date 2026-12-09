@@ -3497,7 +3497,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 nullptr,
                                 filter,
                                 nullptr,
-                                nullptr);
+                                nullptr,
+                                "", false, cparams.qairt_prefill_tokens);
                     }
                 }
             }

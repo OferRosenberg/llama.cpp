@@ -1,5 +1,27 @@
 # Running ggml-qairt through llama.cpp
 
+## Current fixed-profile execution
+
+The default QAIRT policy prepares one shared context containing a 64-token decoder prefill graph, a one-token decoder graph, and one FP16 LM-head graph. Both decoder graphs use KV extent 512. Preparation or binary restoration completes inside `llama_init_from_model`, including with `--no-warmup`. Prompt lengths up to the remaining context capacity reuse these graphs; longer prompts are split into chunks of at most 64 tokens.
+
+Use `C:\Github\qairt-native-arm64\bin\Release` with the QAIRT 2.52 SDK. Set `GGML_QAIRT_LIBRARY_DIR` to the SDK's `lib\aarch64-windows-msvc` directory and add it to `PATH`. This laptop uses `ADSP_LIBRARY_PATH` pointing to `lib\hexagon-v81\unsigned`. SDK DSP architecture selection must match the device.
+
+```powershell
+& C:\Github\qairt-native-arm64\bin\Release\llama-cli.exe `
+  -m C:\Models\Qwen3-0.6B-Q4_0.gguf `
+  --device QAIRT0 -ngl all -c 512 -ub 128 `
+  --flash-attn off --no-repack `
+  --single-turn -n 20 -p 'Explain why the sky is blue.'
+```
+
+W4FP16, shared context, single decoder graph, residual sum and FP16 LM head default to enabled. Disk caching defaults to `readwrite`. Set `GGML_QAIRT_CACHE_MODE=off` for initialization-time graph preparation without source-content hashing or context-binary export/import. INFO cache setup messages show hits/misses and preparation/export/save/import times.
+
+Library applications use `context_params.n_ctx=512`, `n_ubatch>=64`, one sequence, F16 KV storage, disabled flash attention, and full model offload. Model loading should set `model_params.use_extra_bufts=false`, matching CLI `--no-repack`. Only one logits output row per logical batch is currently supported. `llama_qairt_prefill_capacity` reports 64 when the profile is active.
+
+See the [backend README](../../ggml/src/ggml-qairt/README.md) for current options, state handling and qualification. The sections below preserve earlier runtime-path experiments and their historical defaults and performance; they do not describe the current fixed-profile policy.
+
+## Historical native-path development record
+
 The Windows ARM64 backend is usable through ordinary llama.cpp library calls and `llama-cli`. The target for this checkpoint is `C:\Models\Qwen3-0.6B-Q4_0.gguf`, with all 28 transformer blocks eligible for hybrid execution. Supported operations run on HTP; unsupported operations use the normal CPU backend.
 
 No evaluation callback, test-specific buffer override, or context binary is required. QNN graphs are prepared and finalized at runtime.

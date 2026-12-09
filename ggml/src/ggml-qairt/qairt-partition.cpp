@@ -381,7 +381,7 @@ private:
 
 status backend_context::run_partition(const std::vector<ggml_tensor *> & nodes,const std::vector<bool> & exports,const std::vector<uint32_t> & export_reasons,std::vector<pending_output> & pending) {
     try {
-        tensor_inventory inventory(nodes, size_t(1024) * runtime_->config().graph_size_factor);
+        tensor_inventory inventory(nodes, runtime_->config().partition_limits().tensors);
         std::vector<uint64_t> key {0x504152544954494fULL,6,uint64_t(runtime_->config().residual_sum),uint64_t(runtime_->config().enable_w4fp16),nodes.size(),inventory.tensors.size()};
         // Reserve once for fixed tensor metadata plus the optional weight identity.
         const size_t words_per_tensor = 3 + 8 + sizeof(nodes.front()->op_params) / 4 +
@@ -400,15 +400,44 @@ status backend_context::run_partition(const std::vector<ggml_tensor *> & nodes,c
                 key.push_back(reinterpret_cast<uintptr_t>(t->data)-reinterpret_cast<uintptr_t>(allocation->storage));
             }else{key.push_back(0);}
         }
+        cache_digest durable {};
+        if (cache_phase_ == 2 || cache_phase_ == 3) {
+            std::vector<uint64_t> structure {0x504152544954494fULL,6,uint64_t(runtime_->config().residual_sum),uint64_t(runtime_->config().enable_w4fp16),nodes.size(),inventory.tensors.size()};
+            std::vector<const ggml_tensor *> constants;
+            for (bool exported : exports) { structure.push_back(exported); }
+            for (const auto * t : inventory.tensors) {
+                structure.push_back(t->op);structure.push_back(t->type);structure.push_back(t->view_offs);
+                for(size_t i=0;i<4;++i){structure.push_back(t->ne[i]);structure.push_back(t->nb[i]);}
+                for(size_t i=0;i<sizeof(t->op_params)/4;++i){uint32_t word;std::memcpy(&word,reinterpret_cast<const uint8_t *>(t->op_params)+i*4,4);structure.push_back(word);}
+                for(const auto * source:t->src){const auto found=inventory.slots.find(source);structure.push_back(found==inventory.slots.end()?UINT64_MAX:found->second);}
+                const auto parent=inventory.slots.find(t->view_src);structure.push_back(parent==inventory.slots.end()?UINT64_MAX:parent->second);
+                const bool constant=constant_tensor(t,pending);structure.push_back(constant);
+                if(constant){constants.push_back(t);}
+            }
+            durable=profile_identity(structure,constants);
+            if (cache_phase_ == 2) { return status::success(); }
+        }
         prepared_run * entry=nullptr;
         for(size_t i=0;i<cache_.size();++i){if(cache_[i]->key==key){auto hit=std::move(cache_[i]);cache_.erase(cache_.begin()+i);cache_.push_back(std::move(hit));entry=cache_.back().get();++stats_.cache_hits;break;}}
+        if (!entry && cache_phase_ == 3) {
+            entry=restored_profile(durable,key);
+            if(entry && (entry->contract_nodes!=nodes.size() || entry->contract_slots!=inventory.tensors.size())) {
+                throw partition_error("Restored ordinal contract mismatch");
+            }
+        }
+        if (cache_phase_ == 1) { return entry ? status::success() : status::failure(partition_error("Preparation required")); }
+        if (!entry && persistent_cache_enabled() && cache_phase_ != 3) { throw partition_error("Explicit preparation required before inference"); }
         if(!entry) {
             if(!reserve_cache(0)){throw partition_error("Graph cache limit");}
             const auto preparation_start = std::chrono::steady_clock::now();
             auto fresh=std::make_unique<prepared_run>();fresh->key=std::move(key);fresh->partition=std::make_unique<partition_data>();
+            fresh->durable_key=durable;fresh->contract_nodes=nodes.size();fresh->contract_slots=inventory.tensors.size();
             std::shared_ptr<context_owner> graph_context;
             if (runtime_->config().shared_context) {
-                if (!shared_context_) { shared_context_ = checked(context_owner::create(runtime_)); }
+                if (!shared_context_) {
+                    if(persistent_){persistent_->prepare_start_us=uint64_t(ggml_time_us());}
+                    shared_context_ = checked(context_owner::create(runtime_,persistent_cache_enabled()));
+                }
                 graph_context = shared_context_;
             } else { graph_context = checked(context_owner::create(runtime_)); }
             const auto graph_name = runtime_->config().shared_context ? "connected_partition_" + std::to_string(++next_graph_name_) : "connected_partition";
@@ -419,10 +448,14 @@ status backend_context::run_partition(const std::vector<ggml_tensor *> & nodes,c
             const auto finalization_start = std::chrono::steady_clock::now();
             const auto finalized = fresh->graph->finalize();
             const auto preparation_end = std::chrono::steady_clock::now();
-            stats_.preparation_time_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(preparation_end - preparation_start).count());
-            stats_.finalization_time_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(preparation_end - finalization_start).count());
+            const auto preparation_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(preparation_end-preparation_start).count());
+            const auto finalization_us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(preparation_end-finalization_start).count());
+            stats_.preparation_time_us+=preparation_us;stats_.finalization_time_us+=finalization_us;
             stats_.finalization_failures += !finalized.ok();
             checked(finalized);
+            GGML_LOG_INFO("qairt cache: graph %s created/finalized: total=%.3f ms, finalize=%.3f ms\n",
+                fresh->graph->name().c_str(), preparation_us/1000.0, finalization_us/1000.0);
+            if(persistent_){persistent_->prepare_end_us=uint64_t(ggml_time_us());}
             if (profile_metadata_enabled()) {
                 for (const auto & span : fresh->partition->spans) {
                     const auto * node = nodes[span.node];
@@ -442,10 +475,13 @@ status backend_context::run_partition(const std::vector<ggml_tensor *> & nodes,c
             stats_.w4_preparations += fresh->partition->w4_matmuls;
             cache_.push_back(std::move(fresh));entry=cache_.back().get();++stats_.preparations;
         }
+        if (cache_phase_ == 3) { return status::success(); }
         // Refresh selected position tables; cache owns values, never GGML tensor pointers.
         std::unordered_map<uint32_t,std::vector<fp16_bits>> selected_tables;
         for(auto & recipe:entry->partition->ropes) {
-            const auto * t=nodes[recipe.node];const auto p=rope_params(t);const size_t pairs=size_t(p.dimensions/2),tokens=size_t(t->ne[2]);
+            const auto * t=nodes[recipe.node];
+            if(t->op!=GGML_OP_ROPE || !t->src[1]){throw partition_error("Invalid restored RoPE node");}
+            const auto p=rope_params(t);const size_t pairs=size_t(p.dimensions/2),tokens=size_t(t->ne[2]);
             std::vector<int32_t> positions(tokens);ggml_backend_tensor_get(t->src[1],positions.data(),0,tokens*4);
             size_t rows=1024;for(int32_t position:positions){if(position<0 || position>=(1<<20)){throw partition_error("RoPE position outside supported range");}while(rows<=size_t(position)){rows*=2;}}
             std::vector<float> factors;
@@ -500,7 +536,12 @@ status backend_context::run_partition(const std::vector<ggml_tensor *> & nodes,c
             if(input.kind==partition_input_kind::cosine || input.kind==partition_input_kind::sine) {
                 const auto & payload=selected_tables.at(input.id.value);bytes.resize(payload.size()*2);std::memcpy(bytes.data(),payload.data(),bytes.size());
             }else if(input.kind==partition_input_kind::indices || input.kind==partition_input_kind::scatter_indices) {
-                const auto * node=nodes[input.node];const size_t count=size_t(ggml_nelements(t));std::vector<int32_t> indices(count);
+                const auto * node=nodes[input.node];
+                if ((input.kind==partition_input_kind::indices && (node->op!=GGML_OP_GET_ROWS || !node->src[0])) ||
+                    (input.kind==partition_input_kind::scatter_indices && (node->op!=GGML_OP_SET_ROWS || !node->src[2]))) {
+                    throw partition_error("Invalid restored index node");
+                }
+                const size_t count=size_t(ggml_nelements(t));std::vector<int32_t> indices(count);
                 if (input.kind==partition_input_kind::indices) {
                     ggml_backend_tensor_get(t,indices.data(),0,count*4);
                     for(auto value:indices){if(value<0 || value>=node->src[0]->ne[1]){throw partition_error("Gather index outside source rows");}}
